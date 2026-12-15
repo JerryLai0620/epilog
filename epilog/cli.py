@@ -136,6 +136,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
                 "review_status": h.review_status,
                 "tags": list(h.tags),
                 "narrative": h.narrative,
+                "score_breakdown": dict(h.score_breakdown),
             }
             for h in hits
         ]

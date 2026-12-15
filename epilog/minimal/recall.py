@@ -1,14 +1,26 @@
-"""Pure lexical + RRF recall with bounded read-time exponential decay."""
+"""Pure lexical + RRF recall powered by the unified read-time scoring pipeline."""
 from __future__ import annotations
 
 import re
-import time
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from functools import lru_cache
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..episode import parse_anchors
+from ..scoring import (
+    DECAY_FLOOR,
+    DECAY_HALF_LIFE_DAYS,
+    EPHEMERAL_HALF_LIFE_DAYS,
+    PROTECTED_KINDS,
+    ScoringConfig,
+    classify_decay_tier,
+    detect_domain,
+    normalize_lexical_score,
+    normalize_rrf_score,
+    read_time_decay,
+    score_candidate,
+)
 from ..situations import CANONICAL_SITUATIONS, normalise_situation_class
 from ..store import episode_readable
 from ..synonyms import expand_set
@@ -106,76 +118,6 @@ def _event_ts(row: Mapping[str, Any]) -> str:
     return str(row.get("ended_at") or row.get("started_at") or row.get("ts") or "").strip()
 
 
-def _is_protected_row(row: Mapping[str, Any]) -> bool:
-    """Return True if an Episode is exempt from read-time decay."""
-    if row.get("protected"):
-        return True
-    if str(row.get("kind") or "").strip().lower() in PROTECTED_KINDS:
-        return True
-    tags = str(row.get("tags") or "")
-    if tags and any(t.strip().lower() == "protected" for t in tags.split(",")):
-        return True
-    return False
-
-
-def _parse_ts_seconds(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        return float(raw)
-    if isinstance(raw, datetime):
-        dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    text = str(raw).strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
-
-
-def read_time_decay(
-    row: Mapping[str, Any],
-    *,
-    now: datetime | float | int | str | None = None,
-    half_life_days: float = DECAY_HALF_LIFE_DAYS,
-    floor: float = DECAY_FLOOR,
-) -> float:
-    """Compute bounded exponential read-time decay weight in [floor, 1.0].
-
-    Formula: ``w = floor + (1.0 - floor) * (0.5 ** (age_days / half_life_days))``.
-    Exempts ``protected`` rows, disables when ``half_life_days <= 0``, and falls
-    back to ``1.0`` on missing or malformed timestamps.
-    """
-    try:
-        hl = float(half_life_days)
-    except (TypeError, ValueError):
-        return 1.0
-    if hl <= 0.0:
-        return 1.0
-    if _is_protected_row(row):
-        return 1.0
-    raw_ts = row.get("created_at") or _event_ts(row)
-    created_ts = _parse_ts_seconds(raw_ts)
-    if created_ts is None:
-        return 1.0
-    now_ts = _parse_ts_seconds(now) if now is not None else time.time()
-    if now_ts is None:
-        now_ts = time.time()
-    try:
-        f = max(0.0, min(1.0, float(floor)))
-    except (TypeError, ValueError):
-        f = DECAY_FLOOR
-    age_days = max(0.0, (now_ts - created_ts) / 86400.0)
-    return f + (1.0 - f) * (0.5 ** (age_days / hl))
-
-
 def _readable(row: dict) -> bool:
     return episode_readable(
         row,
@@ -219,10 +161,6 @@ def _score_row(
         if distinctive:
             score += 0.10
         matched.extend(sorted(overlap))
-    if review == "needs_revision":
-        score *= 0.5
-    elif review == "provisional":
-        score *= 0.85
     strong = situation_hit or distinctive or len(overlap) >= 2
     if score < min_score or not strong:
         return None
@@ -386,11 +324,19 @@ def recall(
     now: datetime | float | int | str | None = None,
     decay_half_life_days: float = DECAY_HALF_LIFE_DAYS,
     decay_floor: float = DECAY_FLOOR,
+    scoring: ScoringConfig | None = None,
+    cutoff: float | None = None,
 ) -> list[Evidence]:
-    """Return relevant Episodes ranked by RRF, governance weights, and read-time decay."""
+    """Return relevant Episodes ranked by the unified scoring pipeline."""
+    cfg = scoring or ScoringConfig(
+        decay_half_life_days=decay_half_life_days,
+        decay_floor=decay_floor,
+        rrf_k=rrf_k,
+    )
     rows = list(candidates)
     by_id = {str(row.get("id") or ""): row for row in rows}
     want_situation = situation_of(text)
+    query_domain = detect_domain(text, situation_class=want_situation)
     lexical = lexical_hits(rows, text, min_score=min_score)
     fts = _fts_hits(rows, fts_hits or (), k=fts_k)
     semantic = (
@@ -402,15 +348,28 @@ def recall(
     if not fts and not semantic and not links:
         ranked_lexical: list[tuple[float, tuple[Evidence, str, str]]] = []
         for hit in lexical:
-            ev, _, _ = hit
+            ev, kind, tags = hit
             row_meta = by_id.get(ev.episode_id) or {}
-            w = read_time_decay(
+            breakdown = score_candidate(
                 row_meta,
+                mode="lexical",
+                base_raw=ev.score,
+                base_norm=normalize_lexical_score(ev.score, config=cfg),
+                query_domain=query_domain,
+                lanes={"lexical": ev.score},
                 now=now,
-                half_life_days=decay_half_life_days,
-                floor=decay_floor,
+                config=cfg,
+                cutoff_override=cutoff,
             )
-            ranked_lexical.append((round(ev.score * w, 6), hit))
+            final_score = breakdown["final_score"]
+            if final_score < breakdown["cutoff"]:
+                continue
+            scored_ev = replace(
+                ev,
+                score=round(final_score, 4),
+                score_breakdown=breakdown,
+            )
+            ranked_lexical.append((final_score, (scored_ev, kind, tags)))
         ranked_lexical.sort(
             key=lambda item: (-item[0], _rank_key(item[1], want_situation)[1:])
         )
@@ -418,20 +377,24 @@ def recall(
 
     lane_pairs: list[tuple[list[str], float]] = []
     if lexical:
-        lane_pairs.append(([ev.episode_id for ev, _, _ in lexical], 1.0))
+        lane_pairs.append(([ev.episode_id for ev, _, _ in lexical], cfg.lexical_weight))
     if fts:
-        lane_pairs.append(([episode_id for episode_id, _ in fts], FTS_WEIGHT))
+        lane_pairs.append(([episode_id for episode_id, _ in fts], cfg.fts_weight))
     if semantic:
-        lane_pairs.append(([episode_id for episode_id, _ in semantic], SEMANTIC_WEIGHT))
+        lane_pairs.append(([episode_id for episode_id, _ in semantic], cfg.semantic_weight))
     if links:
-        lane_pairs.append(([episode_id for episode_id, _ in links], LINK_WEIGHT))
+        lane_pairs.append(([episode_id for episode_id, _ in links], cfg.link_weight))
     fused = _reciprocal_rank_fusion(
         [ids for ids, _ in lane_pairs],
-        k=rrf_k,
+        k=cfg.rrf_k,
         weights=[weight for _, weight in lane_pairs],
     )
+    max_rrf = sum(weight / (cfg.rrf_k + 1) for ids, weight in lane_pairs if ids)
 
     lexicon = {hit[0].episode_id: hit for hit in lexical}
+    fts_map = dict(fts)
+    sem_map = dict(semantic)
+    link_map = dict(links)
     markers: dict[str, list[str]] = {}
     for episode_id, score in fts:
         markers.setdefault(episode_id, []).append("fts:%.3f" % score)
@@ -440,24 +403,43 @@ def recall(
     for episode_id, score in links:
         markers.setdefault(episode_id, []).append("link:%.3f" % score)
 
-    out: list[tuple[Evidence, str, str]] = []
-    for episode_id, score in fused.items():
+    out: list[tuple[float, tuple[Evidence, str, str]]] = []
+    for episode_id, raw_rrf in fused.items():
         row_meta = by_id.get(episode_id) or {}
-        row_review = str(row_meta.get("review_decision") or "")
-        if row_review == "needs_revision":
-            gov_weight = 0.50
-        elif row_review == "provisional":
-            gov_weight = 0.85
-        else:
-            gov_weight = 1.0
-        decay_weight = read_time_decay(
-            row_meta,
-            now=now,
-            half_life_days=decay_half_life_days,
-            floor=decay_floor,
-        )
-        adj_score = score * gov_weight * decay_weight
         hit = lexicon.get(episode_id)
+        if hit is None and not _readable(row_meta):
+            continue
+        lane_scores: dict[str, float] = {}
+        if hit is not None:
+            lane_scores["lexical"] = hit[0].score
+        if episode_id in fts_map:
+            lane_scores["fts"] = fts_map[episode_id]
+        if episode_id in sem_map:
+            lane_scores["semantic"] = sem_map[episode_id]
+        if episode_id in link_map:
+            lane_scores["link"] = link_map[episode_id]
+
+        breakdown = score_candidate(
+            row_meta,
+            mode="hybrid_rrf",
+            base_raw=raw_rrf,
+            base_norm=normalize_rrf_score(raw_rrf, max_rrf),
+            query_domain=query_domain,
+            lanes=lane_scores,
+            now=now,
+            config=cfg,
+            cutoff_override=cutoff,
+        )
+        final_score = breakdown["final_score"]
+        if final_score < breakdown["cutoff"]:
+            continue
+
+        adj_rrf = (
+            raw_rrf
+            * breakdown["governance_multiplier"]
+            * breakdown["decay_multiplier"]
+            * breakdown["domain_multiplier"]
+        )
         if hit is not None:
             evidence, kind, tags = hit
             matched = tuple(evidence.matched) + tuple(
@@ -465,40 +447,51 @@ def recall(
             )
             out.append(
                 (
-                    replace(evidence, matched=matched, fused=round(adj_score, 6)),
-                    kind,
-                    tags,
+                    final_score,
+                    (
+                        replace(
+                            evidence,
+                            matched=matched,
+                            fused=round(adj_rrf, 6),
+                            score_breakdown=breakdown,
+                        ),
+                        kind,
+                        tags,
+                    ),
                 )
             )
             continue
-        row = by_id.get(episode_id)
-        if row is None or not _readable(row):
-            continue
+        row = row_meta
+        row_review = str(row.get("review_decision") or "")
         tags = str(row.get("tags") or "")
         have_situation = str(row.get("situation_class") or "") or situation_from_tags(tags)
         out.append(
             (
-                Evidence(
-                    episode_id=episode_id,
-                    title=str(row.get("title") or ""),
-                    narrative=str(row.get("narrative_summary") or row.get("body") or "")[:1200],
-                    situation_class=have_situation,
-                    tags=tuple(t.strip() for t in tags.split(",") if t.strip()),
-                    score=0.0,
-                    matched=tuple(markers.get(episode_id, ())),
-                    fused=round(adj_score, 6),
-                    kind=str(row.get("kind") or ""),
-                    unapproved=(row_review not in ("approved", "provisional")),
-                    review_status=row_review or "unreviewed",
-                    provisional=(row_review == "provisional"),
-                    ts=_event_ts(row),
+                final_score,
+                (
+                    Evidence(
+                        episode_id=episode_id,
+                        title=str(row.get("title") or ""),
+                        narrative=str(row.get("narrative_summary") or row.get("body") or "")[:1200],
+                        situation_class=have_situation,
+                        tags=tuple(t.strip() for t in tags.split(",") if t.strip()),
+                        score=0.0,
+                        matched=tuple(markers.get(episode_id, ())),
+                        fused=round(adj_rrf, 6),
+                        kind=str(row.get("kind") or ""),
+                        unapproved=(row_review not in ("approved", "provisional")),
+                        review_status=row_review or "unreviewed",
+                        provisional=(row_review == "provisional"),
+                        ts=_event_ts(row),
+                        score_breakdown=breakdown,
+                    ),
+                    str(row.get("kind") or ""),
+                    tags,
                 ),
-                str(row.get("kind") or ""),
-                tags,
             )
         )
-    out.sort(key=lambda hit: _fused_key(hit, want_situation))
-    return [ev for ev, _, _ in out[:limit]]
+    out.sort(key=lambda item: (-item[0], _rank_key(item[1], want_situation)[1:]))
+    return [ev for _, (ev, _, _) in out[:limit]]
 
 
 RAW_LABEL = "[未摘要]"

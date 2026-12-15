@@ -5,6 +5,7 @@ from .episode import Episode, RawEvent, Block, parse_anchors
 from .episode_format import render_body, require_episode, check_episode
 from .minimal.hybrid import hybrid_recall
 from .minimal.recall import read_time_decay, recall
+from .scoring import ScoringConfig, classify_decay_tier, detect_domain
 from .stance import Stance
 from .store import Store
 from .workspace import init_workspace
@@ -16,9 +17,12 @@ __all__ = [
     "Block",
     "Episode",
     "RawEvent",
+    "ScoringConfig",
     "Stance",
     "Store",
     "check_episode",
+    "classify_decay_tier",
+    "detect_domain",
     "hybrid_recall",
     "init_workspace",
     "parse_anchors",

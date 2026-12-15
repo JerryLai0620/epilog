@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import links as link_layer
+from ..scoring import ScoringConfig
 from ..vectors import center_corpus, center_query, cosine, load_embeddings
 from .contracts import Evidence
 from .recall import DECAY_FLOOR, DECAY_HALF_LIFE_DAYS, FTS_TOP_K, SEMANTIC_FLOOR, recall
@@ -135,6 +136,8 @@ def hybrid_recall(
     now: datetime | float | int | str | None = None,
     decay_half_life_days: float = DECAY_HALF_LIFE_DAYS,
     decay_floor: float = DECAY_FLOOR,
+    scoring: ScoringConfig | None = None,
+    cutoff: float | None = None,
 ) -> list[Evidence]:
     """Parallel FTS5 + Dense Vector recall, 1-hop link expansion, and bounded decay."""
     text = str(query or "")
@@ -188,6 +191,8 @@ def hybrid_recall(
             now=now,
             decay_half_life_days=decay_half_life_days,
             decay_floor=decay_floor,
+            scoring=scoring,
+            cutoff=cutoff,
         )
 
     active_vectors = vectors if projected is not None else None
@@ -208,6 +213,8 @@ def hybrid_recall(
                 now=now,
                 decay_half_life_days=decay_half_life_days,
                 decay_floor=decay_floor,
+                scoring=scoring,
+                cutoff=cutoff,
             )
         ]
         link_scores = linked_neighbours(store, seeds)
@@ -241,4 +248,6 @@ def hybrid_recall(
         now=now,
         decay_half_life_days=decay_half_life_days,
         decay_floor=decay_floor,
+        scoring=scoring,
+        cutoff=cutoff,
     )

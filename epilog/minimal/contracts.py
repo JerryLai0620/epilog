@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..tone import Delivery
 
@@ -24,6 +25,7 @@ class Evidence:
     review_status: str = ""
     provisional: bool = False
     ts: str = ""
+    score_breakdown: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
