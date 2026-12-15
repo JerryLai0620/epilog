@@ -404,6 +404,9 @@ def episode_readable(row: dict, review: str = "", superseded_by: str = "") -> bo
 
 
 class Store:
+    pinned_kinds: tuple[str, ...] = PINNED_KINDS
+    default_actor: str = ACTOR
+
     @staticmethod
     def _reject_symlink_db(raw_path: str) -> None:
         # Check ONLY the database file (and its WAL/SHM sidecars), never parent
@@ -914,7 +917,7 @@ class Store:
     ) -> bool:
         if not self.episode_exists(episode_id):
             raise KeyError(f"unknown episode: {episode_id}")
-        reviewer = reviewer or ACTOR
+        reviewer = reviewer or self.default_actor
         try:
             self.conn.execute(
                 "INSERT INTO episode_reviews"
@@ -1415,7 +1418,7 @@ class Store:
                 "CASE WHEN block_id='' THEN 1 ELSE 0 END AS legacy, "
                 "block_id, chat, started_at, ended_at, message_ids, media_refs, "
                 "subjective_thought, meters_snapshot, reconciliation_log, narrative_summary, "
-                "situation_class, start_msg_id, end_msg_id"
+                "situation_class, start_msg_id, end_msg_id, metadata"
                 f" FROM episodes WHERE kind=?{gate} ORDER BY ts DESC LIMIT ?",
                 (kind, limit),
             ).fetchall()
@@ -1425,7 +1428,7 @@ class Store:
                 "CASE WHEN block_id='' THEN 1 ELSE 0 END AS legacy, "
                 "block_id, chat, started_at, ended_at, message_ids, media_refs, "
                 "subjective_thought, meters_snapshot, reconciliation_log, narrative_summary, "
-                "situation_class, start_msg_id, end_msg_id"
+                "situation_class, start_msg_id, end_msg_id, metadata"
                 f" FROM episodes WHERE 1=1{gate} ORDER BY ts DESC LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -1470,7 +1473,7 @@ class Store:
             "SELECT id, ts, kind, owner, source, confidence, title, body, tags, anchors, "
             "block_id, chat, started_at, ended_at, message_ids, media_refs, "
             "subjective_thought, meters_snapshot, reconciliation_log, narrative_summary, "
-            "situation_class, start_msg_id, end_msg_id"
+            "situation_class, start_msg_id, end_msg_id, metadata"
             f" FROM episodes WHERE ({where}) AND {NOT_RETRACTED}"
             " ORDER BY CASE WHEN title LIKE ? OR body LIKE ? OR tags LIKE ? OR anchors LIKE ?"
             " THEN 0 ELSE 1 END, ts DESC LIMIT ?",
@@ -1599,7 +1602,7 @@ class Store:
             if (
                 not include_unapproved
                 and decision not in ("approved", "provisional")
-                and str(item.get("kind") or "") not in PINNED_KINDS
+                and str(item.get("kind") or "") not in self.pinned_kinds
             ):
                 continue
             anchor_list = parse_anchors(item.get("anchors"))
@@ -1637,16 +1640,17 @@ class Store:
     ) -> list[dict]:
         """Fetch gated recall candidates scoped to ``chat`` plus unscoped rows."""
         limit = max(1, min(int(limit), 1000))
-        fields = "id, ts, started_at, ended_at, kind, title, body, tags, anchors, narrative_summary, situation_class"
+        fields = "id, ts, started_at, ended_at, kind, title, body, tags, anchors, narrative_summary, situation_class, metadata"
         scope = "(chat=? OR chat='')" if chat else ""
         params: tuple = (chat,) if chat else ()
-        marks = ",".join("?" for _ in PINNED_KINDS)
+        pinned_kinds = tuple(self.pinned_kinds)
+        marks = ",".join("?" for _ in pinned_kinds)
         pinned = self.conn.execute(
             f"SELECT {fields} FROM episodes WHERE kind IN ({marks})"
             f" AND {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
             + (f" AND {scope}" if scope else "")
             + " ORDER BY ts DESC LIMIT 200",
-            (*PINNED_KINDS, *params),
+            (*pinned_kinds, *params),
         ).fetchall()
         rows = self.conn.execute(
             f"SELECT {fields} FROM episodes"
@@ -1657,7 +1661,7 @@ class Store:
             )
             + f" AND kind NOT IN ({marks})"
             + " ORDER BY ts DESC LIMIT ?",
-            (*params, *PINNED_KINDS, limit),
+            (*params, *pinned_kinds, limit),
         ).fetchall()
         extra_rows = self._rows_for_ids(include_ids, fields=fields, scope=scope, params=params)
         if not rows and not pinned and not extra_rows:
@@ -1704,7 +1708,7 @@ class Store:
             if (
                 not include_unapproved
                 and item["review_decision"] not in ("approved", "provisional")
-                and str(item.get("kind") or "") not in PINNED_KINDS
+                and str(item.get("kind") or "") not in self.pinned_kinds
             ):
                 continue
             out.append(item)

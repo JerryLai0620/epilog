@@ -366,7 +366,12 @@ def recall(
                 continue
             scored_ev = replace(
                 ev,
-                score=round(final_score, 4),
+                score=round(
+                    ev.score
+                    * breakdown["governance_multiplier"]
+                    * breakdown["domain_multiplier"],
+                    4,
+                ),
                 score_breakdown=breakdown,
             )
             ranked_lexical.append((final_score, (scored_ev, kind, tags)))

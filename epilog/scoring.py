@@ -65,8 +65,8 @@ class ScoringConfig:
     ephemeral_half_life_days: float = EPHEMERAL_HALF_LIFE_DAYS
     provisional_multiplier: float = 0.85
     needs_revision_multiplier: float = 0.50
-    domain_mismatch_multiplier: float = 0.12
-    cutoff: float = 0.15
+    domain_mismatch_multiplier: float = 0.06
+    cutoff: float = 0.08
     lexical_norm_cap: float = 1.10
     lexical_weight: float = 1.0
     fts_weight: float = 1.15
@@ -263,7 +263,7 @@ def domain_multiplier(
     query_domain: str,
     ep_domain: str,
     *,
-    mismatch_multiplier: float = 0.12,
+    mismatch_multiplier: float = 0.06,
     protected: bool = False,
 ) -> float:
     """Apply mismatch penalty when query and non-protected episode domains conflict."""

@@ -127,7 +127,7 @@ def test_golden_tech_query_excludes_or_demotes_casual_chitchat(tmp_path: Path) -
             now=_NOW,
         )
         by_id = {h.episode_id: h for h in unfiltered}
-        assert by_id["ep_chitchat"].score_breakdown["domain_multiplier"] == pytest.approx(0.12)
+        assert by_id["ep_chitchat"].score_breakdown["domain_multiplier"] == pytest.approx(0.06)
         assert by_id["ep_tech"].score_breakdown["final_score"] > by_id["ep_chitchat"].score_breakdown["final_score"]
     finally:
         store.close()
@@ -291,7 +291,7 @@ def test_golden_score_breakdown_completeness_and_normalization_bounds() -> None:
         query_vec=[1.0, 0.0],
         link_scores={"ep_prov": 0.6},
         now=_NOW,
-        scoring=ScoringConfig(cutoff=0.15),
+        scoring=ScoringConfig(cutoff=0.08),
     )
     assert [h.episode_id for h in hyb_hits] == ["ep_strong", "ep_prov"]
     for ev in hyb_hits:
