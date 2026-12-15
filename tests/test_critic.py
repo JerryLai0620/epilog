@@ -1,18 +1,18 @@
 """Unit tests for the orthogonal dual-axis Critic Gate."""
 from __future__ import annotations
 
-from episoda import critic
+from epilog import critic
 
 ALL_GATES = {name: True for name in critic.GATE_NAMES}
 
 NOISE = (
     "[2026-12-01T09:00:00Z] in Alex: 早晨\n"
-    "[2026-12-01T09:01:00Z] out Episoda: 早晨！今日想做咩？\n"
+    "[2026-12-01T09:01:00Z] out Epilog: 早晨！今日想做咩？\n"
     "[2026-12-01T09:02:00Z] in Alex: 拜拜"
 )
 ROUTINE = (
     "[2026-12-01T10:00:00Z] in Alex: 我今日去咗街市睇海鮮，賣家叫 Sam，開價八十蚊，我打算今個禮拜再買。\n"
-    "[2026-12-01T10:02:00Z] out Episoda: 收到，已幫你記低呢個價錢同賣家資料。"
+    "[2026-12-01T10:02:00Z] out Epilog: 收到，已幫你記低呢個價錢同賣家資料。"
 )
 
 
@@ -42,10 +42,10 @@ def _decide(raw=None, transcript=ROUTINE, *, kind="", episode_text="", group=Fal
 
 def test_noise_and_media_detection() -> None:
     assert critic.signals_from_transcript(
-        "[2026-12-01T09:00:00Z] in Alex: 早晨\n[2026-12-01T09:01:00Z] out Episoda: 早唞"
+        "[2026-12-01T09:00:00Z] in Alex: 早晨\n[2026-12-01T09:01:00Z] out Epilog: 早唞"
     ).noise_only
     assert critic.signals_from_transcript(
-        "[2026-12-01T09:00:00Z] in Alex: [image]\n[2026-12-01T09:01:00Z] out Episoda: [sticker]"
+        "[2026-12-01T09:00:00Z] in Alex: [image]\n[2026-12-01T09:01:00Z] out Epilog: [sticker]"
     ).media_only
     assert critic.signals_from_transcript(NOISE).mostly_noise
     assert not critic.signals_from_transcript(ROUTINE).noise_only

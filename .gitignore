@@ -15,7 +15,7 @@ coverage.xml
 # Local runtime state
 .env
 .env.*
-.episoda/
+.epilog/
 config.local.json
 data/
 logs/

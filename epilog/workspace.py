@@ -12,7 +12,7 @@ from .minimal.recall import DECAY_FLOOR, DECAY_HALF_LIFE_DAYS, read_time_decay
 from .stance import Stance
 from .store import Store
 
-DEFAULT_WORKSPACE_DIR = ".episoda"
+DEFAULT_WORKSPACE_DIR = ".epilog"
 
 
 def _normalise_rules(persona_rules: str | Iterable[str] | None) -> list[str]:
@@ -35,7 +35,7 @@ def init_workspace(
     lang: str = "en",
     persona_rules: str | Iterable[str] | None = None,
     owner: str = "owner",
-    agent_name: str = "Episoda",
+    agent_name: str = "Epilog",
 ) -> dict:
     """Initialize ``workspace_dir`` with config, SQLite ledger, protected rules, and bootstrap memory."""
     root = Path(workspace_dir)
@@ -48,7 +48,7 @@ def init_workspace(
         rules = ["Be direct, factual, and honest without flattery or sycophancy."]
 
     config = {
-        "agent_name": str(agent_name or "Episoda").strip(),
+        "agent_name": str(agent_name or "Epilog").strip(),
         "owner": str(owner or "owner").strip(),
         "language": str(lang or "en").strip(),
         "persona_rules": rules,
@@ -109,19 +109,19 @@ def init_workspace(
         bootstrap_ep = None
         if not store.list_episodes(limit=1, kind="curated"):
             boot_body = render_body(
-                content=f"Initialized Episoda workspace at {root.name}/memory.db with language={config['language']}.",
+                content=f"Initialized Epilog workspace at {root.name}/memory.db with language={config['language']}.",
                 thread="Workspace bootstrap and configuration",
                 understanding="The project memory ledger is active and governed by append-only rules and protected preferences.",
                 response="Confirmed workspace health and verified recall readback.",
             )
             bootstrap_ep = stance.remember(
-                title="Episoda Workspace Initialized",
+                title="Epilog Workspace Initialized",
                 body=boot_body,
                 kind="curated",
                 source="workspace-init",
                 confidence="confirmed",
                 tags=("bootstrap", "verified"),
-                anchors=("bootstrap", "episoda", "init", "初始化", "驗證"),
+                anchors=("bootstrap", "epilog", "init", "初始化", "驗證"),
                 owner=config["owner"],
                 actor=config["owner"],
                 id_prefix="ep_boot",

@@ -24,7 +24,7 @@ SEMANTIC_MIN = 0.55
 
 WEAK_TAGS = frozenset({
     "episode", "image", "voice", "video", "text", "audio",
-    "split", "memory", "identity", "continuity", "owner", "episoda",
+    "split", "memory", "identity", "continuity", "owner", "epilog",
     "from-draft", "reviewed", "draft", "auto-summary", "bulk-summary",
 })
 DATE_TAG = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -705,7 +705,7 @@ def _class_rank(seed_classes: set[str], row: dict | None) -> int:
 
 
 def _same_thread_seconds() -> int:
-    raw = os.environ.get("EPISODA_SAME_THREAD_SECONDS")
+    raw = os.environ.get("EPILOG_SAME_THREAD_SECONDS")
     if raw is None or not str(raw).strip():
         return SAME_THREAD_DEFAULT_SECONDS
     try:

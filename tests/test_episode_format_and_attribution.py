@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from episoda.attribution import attribution_problem, speaker_claims_problem, speaker_tags, transcript_speakers
-from episoda.episode_format import EpisodeFormatError, render_body, require_episode
+from epilog.attribution import attribution_problem, speaker_claims_problem, speaker_tags, transcript_speakers
+from epilog.episode_format import EpisodeFormatError, render_body, require_episode
 
 TRANSCRIPT = (
     "[2026-12-10T10:00:00Z] in Vera: 週末我想去試抹茶千層蛋糕\n"
@@ -27,7 +27,7 @@ def test_four_part_format_gate() -> None:
     )
     with pytest.raises(EpisodeFormatError):
         require_episode(
-            body="[2026-12-10T10:00:00Z] in Vera: hi\n[2026-12-10T10:01:00Z] out Episoda: hi",
+            body="[2026-12-10T10:00:00Z] in Vera: hi\n[2026-12-10T10:01:00Z] out Epilog: hi",
             kind="conversation",
             narrative_summary="greeting",
             subjective_thought="none",

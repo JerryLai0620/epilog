@@ -29,7 +29,7 @@ class Writer:
         ep = Episode(
             id=episode_id,
             kind="conversation",
-            owner="episoda",
+            owner="epilog",
             ts=stamp,
             source="writer",
             confidence="observed",

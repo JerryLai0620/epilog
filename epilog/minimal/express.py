@@ -23,7 +23,7 @@ def build_prompt(decision: GateDecision, stance: StanceLine, evidence: list[Evid
         f"Delivery: tone={delivery.tone}, mood={delivery.mood}, energy={delivery.energy}, "
         f"warmth={delivery.warmth}, length={delivery.length}.",
         delivery.directive(),
-        "Recalled Episodes (use episoda.Store.get_episode for full text if needed):",
+        "Recalled Episodes (use epilog.Store.get_episode for full text if needed):",
     ]
     for e in evidence:
         tags = ",".join(e.tags[:8]) or "-"

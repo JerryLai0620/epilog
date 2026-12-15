@@ -10,13 +10,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from episoda import Stance, Store, hybrid_recall, render_body
+from epilog import Stance, Store, hybrid_recall, render_body
 
 
 def _llm_or_mock_reply(prompt: str, user_msg: str, evidence_titles: list[str]) -> str:
-    api_key = os.environ.get("EPISODA_API_KEY", "").strip()
-    base_url = os.environ.get("EPISODA_BASE_URL", "").strip().rstrip("/")
-    model = os.environ.get("EPISODA_MODEL", "gpt-4o-mini").strip()
+    api_key = os.environ.get("EPILOG_API_KEY", "").strip()
+    base_url = os.environ.get("EPILOG_BASE_URL", "").strip().rstrip("/")
+    model = os.environ.get("EPILOG_MODEL", "gpt-4o-mini").strip()
     if api_key and base_url:
         payload = json.dumps({"model": model, "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": user_msg}], "temperature": 0.2}).encode("utf-8")
         req = urllib.request.Request(f"{base_url}/chat/completions", data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"})

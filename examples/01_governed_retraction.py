@@ -7,8 +7,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from episoda import Stance, Store, hybrid_recall, render_body
-from episoda.critic import GATE_NAMES, coerce_assessment, decide, signals_from_transcript
+from epilog import Stance, Store, hybrid_recall, render_body
+from epilog.critic import GATE_NAMES, coerce_assessment, decide, signals_from_transcript
 
 ALL_GATES = {name: True for name in GATE_NAMES}
 
@@ -17,7 +17,7 @@ def main() -> None:
     store = Store(":memory:")
     stance = Stance(store, actor="owner")
     try:
-        t1 = "[2026-12-01T09:00:00Z] in Alex: 週二早上十點在會議室 A 做架構評審，大家都確定可以。\n[2026-12-01T09:01:00Z] out Episoda: 收到，已記錄週二上午十點會議室 A。"
+        t1 = "[2026-12-01T09:00:00Z] in Alex: 週二早上十點在會議室 A 做架構評審，大家都確定可以。\n[2026-12-01T09:01:00Z] out Epilog: 收到，已記錄週二上午十點會議室 A。"
         v1 = decide(coerce_assessment({"topic": "routine_fact", "reason_code": "routine", "confidence": 0.90, "gates": ALL_GATES}), signals_from_transcript(t1))
         assert v1.disposition == "auto_approve"
 
@@ -31,7 +31,7 @@ def main() -> None:
         print(f"[1] Critic={v1.disposition} -> stored {ep_old.id}")
         print(f"    Initial recall: {[h.title for h in hybrid_recall(store, '架構評審 時間', chat='team-sync')]}")
 
-        t2 = "[2026-12-01T14:00:00Z] in Alex: 更正！架構評審改為週四下午三點會議室 B，週二取消。\n[2026-12-01T14:01:00Z] out Episoda: 了解，已收到改期通知。"
+        t2 = "[2026-12-01T14:00:00Z] in Alex: 更正！架構評審改為週四下午三點會議室 B，週二取消。\n[2026-12-01T14:01:00Z] out Epilog: 了解，已收到改期通知。"
         v2 = decide(coerce_assessment({"topic": "routine_fact", "reason_code": "fact_conflict", "confidence": 0.92, "gates": ALL_GATES, "fact_conflict": True}), signals_from_transcript(t2), episode_text="更正：改為週四 15:00")
         assert v2.disposition == "human" and v2.review_decision == "needs_revision"
         print(f"[2] Correction Critic={v2.disposition} (reason={v2.reason_code})")

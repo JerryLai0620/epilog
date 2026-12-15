@@ -6,11 +6,11 @@ from datetime import timedelta
 
 import pytest
 
-from episoda.config import iso, now
-from episoda.episode import Episode
-from episoda.episode_format import render_body
-from episoda.stance import Stance
-from episoda.store import Store
+from epilog.config import iso, now
+from epilog.episode import Episode
+from epilog.episode_format import render_body
+from epilog.stance import Stance
+from epilog.store import Store
 
 
 def _curated(ep_id: str, title: str, content: str, *, supersedes: str = "") -> Episode:

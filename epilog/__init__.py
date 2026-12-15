@@ -1,4 +1,4 @@
-"""Episoda: governed, episode-native memory engine for Python."""
+"""Epilog: governed, episode-native memory engine for Python."""
 from __future__ import annotations
 
 from .episode import Episode, RawEvent, Block, parse_anchors

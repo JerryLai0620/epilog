@@ -15,7 +15,7 @@ from pathlib import Path
 SKIP_DIRS = {
     ".git", ".venv", "venv", "node_modules", "__pycache__",
     "dist", "build", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    ".episoda", "data", "logs", "tmp",
+    ".epilog", "data", "logs", "tmp",
 }
 SKIP_SUFFIXES = {
     ".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",

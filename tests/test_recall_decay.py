@@ -6,15 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from episoda.episode import Episode
-from episoda.minimal.hybrid import hybrid_recall
-from episoda.minimal.recall import (
+from epilog.episode import Episode
+from epilog.minimal.hybrid import hybrid_recall
+from epilog.minimal.recall import (
     DECAY_FLOOR,
     DECAY_HALF_LIFE_DAYS,
     read_time_decay,
     recall,
 )
-from episoda.store import Store
+from epilog.store import Store
 
 _NOW = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
 

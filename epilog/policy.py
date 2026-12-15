@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class AppraisalPolicy:
-    address_markers: tuple[str, ...] = ("episoda", "vera")
+    address_markers: tuple[str, ...] = ("epilog", "vera")
     question_markers: tuple[str, ...] = (
         "?", "？", "嗎", "嗎？", "如何", "點算",
         "why", "how", "what", "when", "where",
@@ -94,7 +94,7 @@ class BlockPolicy:
     min_messages: int = 2
     low_value_status: str = "low_value"
     kind: str = "conversation"
-    owner: str = "episoda"
+    owner: str = "epilog"
     confidence: str = "observed"
     tags: tuple[str, ...] = ("conversation", "block")
     group_tag: str = "group"
@@ -128,7 +128,7 @@ class RememberPolicy:
     kind: str = "live"
     source: str = "console"
     confidence: str = "observed"
-    owner: str = "episoda"
+    owner: str = "epilog"
     actor: str = "stance"
     id_prefix: str = "ep_live"
 

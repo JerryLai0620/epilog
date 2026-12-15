@@ -1,4 +1,4 @@
-# Episoda 示例集
+# Epilog 示例集
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [日本語](README.ja.md) | [Español](README.es.md) | [Русский](README.ru.md)
 
@@ -14,6 +14,6 @@
 `04_minimal_companion.py` 可选配真实 LLM API 模式：
 
 ```bash
-EPISODA_API_KEY="your-key" EPISODA_BASE_URL="https://api.openai.com/v1" EPISODA_MODEL="gpt-4o-mini" \
+EPILOG_API_KEY="your-key" EPILOG_BASE_URL="https://api.openai.com/v1" EPILOG_MODEL="gpt-4o-mini" \
   python3 examples/04_minimal_companion.py
 ```

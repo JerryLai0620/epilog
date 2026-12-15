@@ -3,13 +3,13 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "episoda"
+name = "epilog-mem"
 version = "0.2.0"
 description = "Governed, episode-native memory engine with append-only auditability, dual-axis critic gating, and bounded read-time decay"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "episoda contributors" }]
+authors = [{ name = "epilog contributors" }]
 keywords = ["memory", "episodes", "recall", "critic-gate", "sqlite", "agents"]
 classifiers = [
   "Development Status :: 3 - Alpha",
@@ -27,10 +27,10 @@ embeddings = ["fastembed>=0.3"]
 dev = ["pytest>=8.0", "build>=1.2"]
 
 [project.scripts]
-episoda = "episoda.cli:main"
+epilog = "epilog.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["episoda"]
+packages = ["epilog"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

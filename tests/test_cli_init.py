@@ -4,14 +4,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from episoda.cli import main
-from episoda.minimal.recall import read_time_decay
-from episoda.store import Store
-from episoda.workspace import init_workspace
+from epilog.cli import main
+from epilog.minimal.recall import read_time_decay
+from epilog.store import Store
+from epilog.workspace import init_workspace
 
 
 def test_init_workspace_creates_protected_profile_and_verifies_recall(tmp_path: Path) -> None:
-    ws = tmp_path / ".episoda"
+    ws = tmp_path / ".epilog"
     res = init_workspace(
         ws,
         lang="zh-TW",
@@ -39,7 +39,7 @@ def test_init_workspace_creates_protected_profile_and_verifies_recall(tmp_path: 
 
 
 def test_cli_init_remember_recall_retract_status(tmp_path: Path, capsys) -> None:
-    ws = tmp_path / ".episoda"
+    ws = tmp_path / ".epilog"
     rc = main([
         "init", "--dir", str(ws), "--lang", "zh-TW",
         "--persona-rules", "直接坦誠，不討好", "--json",

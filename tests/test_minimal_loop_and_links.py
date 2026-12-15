@@ -1,13 +1,13 @@
 """Unit tests for MinimalLoop, Writer, linker, vectors, and synonyms."""
 from __future__ import annotations
 
-from episoda.episode import Episode
-from episoda.links import build_links, expand, suggest_links
-from episoda.minimal import MinimalLoop
-from episoda.minimal.writer import Writer
-from episoda.store import Store
-from episoda.synonyms import expand_terms
-from episoda.vectors import center_corpus, center_query, pack_vector, unpack_vector
+from epilog.episode import Episode
+from epilog.links import build_links, expand, suggest_links
+from epilog.minimal import MinimalLoop
+from epilog.minimal.writer import Writer
+from epilog.store import Store
+from epilog.synonyms import expand_terms
+from epilog.vectors import center_corpus, center_query, pack_vector, unpack_vector
 
 
 def test_minimal_loop_and_writer() -> None:

@@ -1,18 +1,18 @@
 """Unit tests for hybrid recall, RRF, governance weights, and chat isolation."""
 from __future__ import annotations
 
-from episoda.episode import Episode
-from episoda.minimal.hybrid import hybrid_recall
-from episoda.minimal.recall import recall
-from episoda.store import Store
-from episoda.vectors import center_corpus
+from epilog.episode import Episode
+from epilog.minimal.hybrid import hybrid_recall
+from epilog.minimal.recall import recall
+from epilog.store import Store
+from epilog.vectors import center_corpus
 
 
 def _ep(ep_id: str, *, title: str, body: str, chat: str = "", anchors: tuple[str, ...] = ()) -> Episode:
     return Episode(
         id=ep_id,
         kind="conversation",
-        owner="episoda",
+        owner="epilog",
         ts="2026-12-10T10:00:00+00:00",
         source="test",
         confidence="high",
@@ -79,7 +79,7 @@ def test_provisional_governance_penalty_and_hybrid_vectors() -> None:
         "ep_appr": [1.0, 0.0],
         "ep_other": [0.0, 1.0],
     })
-    from episoda.vectors import center_query
+    from epilog.vectors import center_query
 
     hits = recall(
         rows,

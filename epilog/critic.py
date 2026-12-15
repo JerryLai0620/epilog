@@ -635,7 +635,7 @@ def decide(
 
 
 CRITIC_SYSTEM = (
-    "You are Episoda's memory reviewer. Output one JSON object only without markdown fences. "
+    "You are Epilog's memory reviewer. Output one JSON object only without markdown fences. "
     "Be strict and conservative: route uncertain or risky items to human review."
 )
 

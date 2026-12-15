@@ -13,7 +13,7 @@ _REQUEST_WORDS = re.compile(r"(問|請|要求|想|希望|推薦|叫|吩咐|話|�
 def transcript_speakers(
     transcript: str,
     *,
-    assistant_names: Iterable[str] = ("episoda", "assistant"),
+    assistant_names: Iterable[str] = ("epilog", "assistant"),
 ) -> list[str]:
     """Distinct human speakers in a block transcript in first-seen order."""
     ignored = {str(name).strip().lower() for name in assistant_names if str(name).strip()}
@@ -30,7 +30,7 @@ def transcript_speakers(
 def speaker_tags(
     transcript: str,
     *,
-    assistant_names: Iterable[str] = ("episoda", "assistant"),
+    assistant_names: Iterable[str] = ("epilog", "assistant"),
 ) -> tuple[str, ...]:
     """One ``speaker:<slug>`` tag per human speaker in the transcript."""
     tags = []
@@ -60,7 +60,7 @@ def attribution_problem(
     transcript: str,
     owner: str = "",
     *,
-    assistant_names: Iterable[str] = ("episoda", "assistant"),
+    assistant_names: Iterable[str] = ("epilog", "assistant"),
 ) -> str:
     """Catch omitted speakers or phantom attribution in multi-speaker summaries."""
     text = str(body or "")
@@ -106,7 +106,7 @@ def speaker_claims_problem(
     episode: dict[str, Any],
     transcript: str,
     *,
-    assistant_names: Iterable[str] = ("episoda", "assistant"),
+    assistant_names: Iterable[str] = ("epilog", "assistant"),
 ) -> str:
     """Verify drafted ``speakers:[{name, said}]`` against each speaker's lines."""
     names = transcript_speakers(transcript, assistant_names=assistant_names)

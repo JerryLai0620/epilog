@@ -79,6 +79,7 @@ class Episode:
     start_msg_id: str = ""
     end_msg_id: str = ""
     anchors: tuple[str, ...] = field(default_factory=tuple)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def as_row(self) -> dict:
         return {
@@ -105,6 +106,7 @@ class Episode:
             "start_msg_id": self.start_msg_id,
             "end_msg_id": self.end_msg_id,
             "anchors": json.dumps(list(parse_anchors(self.anchors)), ensure_ascii=False),
+            "metadata": json.dumps(self.metadata or {}, ensure_ascii=False),
         }
 
 
@@ -199,6 +201,15 @@ def parse_episode(text: str) -> Episode:
     missing = [k for k in required if not meta.get(k)]
     if missing:
         raise ValueError(f"missing front matter keys: {missing}")
+    raw_meta = meta.get("metadata", "")
+    parsed_meta: dict[str, Any] = {}
+    if raw_meta:
+        try:
+            loaded_meta = json.loads(raw_meta)
+            if isinstance(loaded_meta, dict):
+                parsed_meta = loaded_meta
+        except json.JSONDecodeError:
+            parsed_meta = {}
     return Episode(
         id=meta["id"],
         kind=meta["kind"],
@@ -211,6 +222,7 @@ def parse_episode(text: str) -> Episode:
         tags=tags,
         situation_class=meta.get("situation_class", ""),
         anchors=parse_anchors(meta.get("anchors", "")),
+        metadata=parsed_meta,
     )
 
 

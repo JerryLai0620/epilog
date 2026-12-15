@@ -1,4 +1,4 @@
-# Episoda Examples
+# Epilog Examples
 
 **English** | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [Español](README.es.md) | [Русский](README.ru.md)
 
@@ -14,6 +14,6 @@ All examples run completely offline with zero external API keys, using `:memory:
 Optional real LLM mode for `04_minimal_companion.py`:
 
 ```bash
-EPISODA_API_KEY="your-key" EPISODA_BASE_URL="https://api.openai.com/v1" EPISODA_MODEL="gpt-4o-mini" \
+EPILOG_API_KEY="your-key" EPILOG_BASE_URL="https://api.openai.com/v1" EPILOG_MODEL="gpt-4o-mini" \
   python3 examples/04_minimal_companion.py
 ```

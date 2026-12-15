@@ -20,7 +20,7 @@ class PromotionPolicy:
 
     source: str = "draft_brief"
     kind: str = "conversation"
-    owner: str = "episoda"
+    owner: str = "epilog"
     situation_class: str = "對話"
     tags: tuple[str, ...] = ("group", "reviewed")
     confidence: str = "observed"

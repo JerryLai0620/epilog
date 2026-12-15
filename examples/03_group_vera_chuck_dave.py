@@ -6,9 +6,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from episoda import Stance, Store, hybrid_recall, render_body
-from episoda.attribution import speaker_claims_problem, speaker_tags
-from episoda.critic import GATE_NAMES, coerce_assessment, decide, signals_from_transcript
+from epilog import Stance, Store, hybrid_recall, render_body
+from epilog.attribution import speaker_claims_problem, speaker_tags
+from epilog.critic import GATE_NAMES, coerce_assessment, decide, signals_from_transcript
 
 TRANSCRIPT = (
     "[2026-12-10T19:00:00Z] in Vera: 我訂好了週末的抹茶千層蛋糕。\n"

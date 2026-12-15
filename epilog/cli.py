@@ -1,4 +1,4 @@
-"""Command-line interface for Episoda workspace setup and memory operations."""
+"""Command-line interface for Epilog workspace setup and memory operations."""
 from __future__ import annotations
 
 import argparse
@@ -62,7 +62,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(result)
     else:
-        print(f"Initialized episoda workspace at {result['workspace']}")
+        print(f"Initialized epilog workspace at {result['workspace']}")
         print(f"- language: {result['language']}")
         print(f"- protected episode: {result['protected_episode_id']} (decay={result['verified']['protected_decay_weight']})")
         if result["bootstrap_episode_id"]:
@@ -74,7 +74,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_remember(args: argparse.Namespace) -> int:
     db_path = _resolve_db(args.dir)
     if not db_path.exists():
-        raise FileNotFoundError(f"memory.db not found in {args.dir}; run 'python3 -m episoda init' first")
+        raise FileNotFoundError(f"memory.db not found in {args.dir}; run 'python3 -m epilog init' first")
     tags = tuple(t.strip() for t in (args.tags or "").split(",") if t.strip())
     if args.protected and "protected" not in tags:
         tags = tags + ("protected",)
@@ -116,7 +116,7 @@ def cmd_remember(args: argparse.Namespace) -> int:
 def cmd_recall(args: argparse.Namespace) -> int:
     db_path = _resolve_db(args.dir)
     if not db_path.exists():
-        raise FileNotFoundError(f"memory.db not found in {args.dir}; run 'python3 -m episoda init' first")
+        raise FileNotFoundError(f"memory.db not found in {args.dir}; run 'python3 -m epilog init' first")
     store = Store(db_path)
     try:
         hits = hybrid_recall(
@@ -212,18 +212,18 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="episoda",
+        prog="epilog",
         description="Governed episode-native memory CLI.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("init", help="Initialize .episoda workspace and protected boundary memory")
-    p.add_argument("--dir", default=DEFAULT_WORKSPACE_DIR, help="Workspace directory (default: .episoda)")
+    p = sub.add_parser("init", help="Initialize .epilog workspace and protected boundary memory")
+    p.add_argument("--dir", default=DEFAULT_WORKSPACE_DIR, help="Workspace directory (default: .epilog)")
     p.add_argument("--lang", default="en", help="Primary communication language (e.g. zh-TW, zh, en)")
     p.add_argument("--persona-rules", default="", help="Semicolon-separated communication/boundary rules")
     p.add_argument("--rule", action="append", default=[], help="Add one boundary rule (repeatable)")
     p.add_argument("--owner", default="owner", help="Owner identifier")
-    p.add_argument("--agent-name", default="Episoda", help="Agent display name")
+    p.add_argument("--agent-name", default="Epilog", help="Agent display name")
     p.add_argument("-i", "--interactive", action="store_true", help="Prompt interactively for options")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
     p.set_defaults(fn=cmd_init)

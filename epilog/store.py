@@ -6,6 +6,7 @@ import binascii
 import fcntl
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -403,21 +404,51 @@ def episode_readable(row: dict, review: str = "", superseded_by: str = "") -> bo
 
 
 class Store:
+    @staticmethod
+    def _reject_symlink_db(raw_path: str) -> None:
+        # Check ONLY the database file (and its WAL/SHM sidecars), never parent
+        # directories, so macOS /var -> /private/var symlinks in tmp_path work.
+        if raw_path.startswith("file:"):
+            return
+        for candidate in (raw_path, f"{raw_path}-wal", f"{raw_path}-shm"):
+            if os.path.islink(candidate):
+                raise ValueError(f"Refusing to open symlink database path: {candidate}")
+
+    @staticmethod
+    def _secure_db_file(path: Path) -> None:
+        try:
+            if path.exists() and not os.path.islink(path):
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+    def _secure_db_files(self) -> None:
+        if self._is_memory or str(self.path).startswith("file:"):
+            return
+        self._secure_db_file(self.path)
+        for suffix in ("-wal", "-shm", ".write.lock"):
+            self._secure_db_file(self.path.with_name(self.path.name + suffix))
+
     def __init__(self, path: Path | str = DB_PATH):
         raw_path = str(path)
         self._is_memory = raw_path == ":memory:" or raw_path.startswith("file::memory:")
         self._mem_lock = threading.RLock()
         self.path = Path(raw_path)
         if not self._is_memory:
+            self._reject_symlink_db(raw_path)
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(raw_path, timeout=15, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
+        if not self._is_memory:
+            self._secure_db_files()
         with self.write_lock():
             self.conn.execute("PRAGMA busy_timeout=15000")
             if not self._is_memory:
                 self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self._ensure_schema()
+            if not self._is_memory:
+                self._secure_db_files()
 
     def _ensure_schema(self) -> None:
         self.conn.executescript(SCHEMA)
@@ -436,6 +467,7 @@ class Store:
             "start_msg_id": "TEXT NOT NULL DEFAULT ''",
             "end_msg_id": "TEXT NOT NULL DEFAULT ''",
             "anchors": "TEXT NOT NULL DEFAULT '[]'",
+            "metadata": "TEXT NOT NULL DEFAULT '{}'",
         })
         self._migrate_columns("raw_events", {
             "reply_to_message_id": "TEXT NOT NULL DEFAULT ''",
@@ -673,6 +705,7 @@ class Store:
         out["anchors"] = "[]"
         out["meters_snapshot"] = "{}"
         out["reconciliation_log"] = "{}"
+        out["metadata"] = "{}"
         out["forgotten"] = dict(forgotten)
         return out
 
@@ -813,7 +846,7 @@ class Store:
                 "id", "ts", "kind", "owner", "source", "confidence", "title", "body", "tags",
                 "block_id", "chat", "started_at", "ended_at", "message_ids", "media_refs",
                 "subjective_thought", "meters_snapshot", "reconciliation_log", "narrative_summary",
-                "situation_class", "start_msg_id", "end_msg_id", "anchors",
+                "situation_class", "start_msg_id", "end_msg_id", "anchors", "metadata",
             )
             self.conn.execute(
                 f"INSERT INTO episodes ({', '.join(columns)}, created_at)"
@@ -1479,7 +1512,7 @@ class Store:
         if not episode_ids:
             return []
         try:
-            from episoda.links import expand as expand_links
+            from epilog.links import expand as expand_links
         except Exception:
             return []
         try:
@@ -1795,7 +1828,7 @@ class Store:
 
     def append_control(
         self,
-        actor: str = "episoda",
+        actor: str = "epilog",
         action: str = "",
         reason: str = "",
         payload: dict | None = None,

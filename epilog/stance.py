@@ -9,7 +9,7 @@ import logging
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Mapping
 
 from .config import ACTOR, FORGET_GRACE_DAYS, iso, nightly, now
 from .drafts import DraftChecksumError, draft_checksum, parse_message_ids
@@ -128,6 +128,9 @@ def block_id_for(prefix: str, chat: str, stamp: str, event_id: str = "") -> str:
 
 class Stance:
     """Single write gate for runtime control state, blocks, and Episodes."""
+
+    KILL_CONFIRM = "KILL EPILOG"
+    RESUME_CONFIRM = "RESUME EPILOG"
 
     def __init__(
         self,
@@ -629,6 +632,7 @@ class Stance:
         end_msg_id: str = "",
         media_refs: tuple[dict, ...] = (),
         ts: str = "",
+        metadata: Mapping[str, Any] | None = None,
     ) -> Episode:
         policy = self.policy.remember
         kind = kind or policy.kind
@@ -684,6 +688,7 @@ class Stance:
             situation_class=situation_class,
             reconciliation_log={"supersedes": supersedes} if supersedes else {},
             anchors=clean_anchors,
+            metadata=clean_json(dict(metadata)) if isinstance(metadata, Mapping) and metadata else {},
         )
         if not self.store.insert_episode(ep):
             raise RuntimeError("episode id collision; retry")
@@ -737,7 +742,7 @@ class Stance:
         actual_checksum = draft_checksum(draft)
         if not expected_checksum:
             raise DraftChecksumError(
-                "expected_checksum is required; compute it with episoda.drafts.draft_checksum(draft)"
+                "expected_checksum is required; compute it with epilog.drafts.draft_checksum(draft)"
             )
         if not hmac.compare_digest(str(expected_checksum), actual_checksum):
             raise DraftChecksumError(
@@ -1053,13 +1058,13 @@ class Stance:
         actor = actor or self.actor
         state = self.store.kv_get("runtime_state", "running")
         if action == "kill":
-            if confirm != "KILL EPISODA":
-                raise PermissionError('confirmation phrase must be "KILL EPISODA"')
+            if confirm != self.KILL_CONFIRM:
+                raise PermissionError(f'confirmation phrase must be "{self.KILL_CONFIRM}"')
             self._set_state("killed", actor, action, reason, payload)
             return self.status()
         if action == "resume":
-            if confirm != "RESUME EPISODA":
-                raise PermissionError('confirmation phrase must be "RESUME EPISODA"')
+            if confirm != self.RESUME_CONFIRM:
+                raise PermissionError(f'confirmation phrase must be "{self.RESUME_CONFIRM}"')
             self.store.kv_set("runtime_state", "running")
             self.store.append_control(actor, action, reason, payload or {})
             return self.status()

@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from episoda import Episode, Store, hybrid_recall, read_time_decay
+from epilog import Episode, Store, hybrid_recall, read_time_decay
 
 NOW = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
 
