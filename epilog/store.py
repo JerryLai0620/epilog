@@ -432,7 +432,13 @@ class Store:
         for suffix in ("-wal", "-shm", ".write.lock"):
             self._secure_db_file(self.path.with_name(self.path.name + suffix))
 
-    def __init__(self, path: Path | str = DB_PATH):
+    def __init__(
+        self,
+        path: Path | str = DB_PATH,
+        *,
+        init_schema: bool = True,
+        check_same_thread: bool = True,
+    ):
         raw_path = str(path)
         self._is_memory = raw_path == ":memory:" or raw_path.startswith("file::memory:")
         self._mem_lock = threading.RLock()
@@ -440,18 +446,33 @@ class Store:
         if not self._is_memory:
             self._reject_symlink_db(raw_path)
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(raw_path, timeout=15, isolation_level=None)
+        self.conn = sqlite3.connect(
+            raw_path,
+            timeout=15,
+            isolation_level=None,
+            check_same_thread=check_same_thread,
+        )
         self.conn.row_factory = sqlite3.Row
-        if not self._is_memory:
+        if not self._is_memory and init_schema:
             self._secure_db_files()
-        with self.write_lock():
+        if init_schema:
+            with self.write_lock():
+                self.conn.execute("PRAGMA busy_timeout=15000")
+                if not self._is_memory:
+                    self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+                self._ensure_schema()
+                if not self._is_memory:
+                    self._secure_db_files()
+        else:
             self.conn.execute("PRAGMA busy_timeout=15000")
-            if not self._is_memory:
-                self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
-            self._ensure_schema()
-            if not self._is_memory:
-                self._secure_db_files()
+            self._fts_enabled = (
+                self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='episodes_fts'"
+                ).fetchone()
+                is not None
+            )
 
     def _ensure_schema(self) -> None:
         self.conn.executescript(SCHEMA)
@@ -1570,8 +1591,9 @@ class Store:
         prefetch = min(max(cap * 3, 40), 500)
         scope_sql = " AND (e.chat = ? OR e.chat = '')" if chat else ""
         params: tuple[Any, ...] = (match_expr, chat, prefetch) if chat else (match_expr, prefetch)
-        not_retracted_e = NOT_RETRACTED.replace("id NOT IN", "e.id NOT IN", 1)
-        not_forgotten_e = NOT_FORGOTTEN.replace("id NOT IN", "e.id NOT IN", 1)
+        # episodes_fts is kept in strict sync with retractions and forget events
+        # (both on startup via sync_episodes_fts() and on every mutation), so no
+        # correlated NOT_FORGOTTEN / NOT_RETRACTED subquery is needed here.
         try:
             rows = self.conn.execute(
                 "SELECT f.episode_id AS id, e.kind, e.title, e.narrative_summary,"
@@ -1580,7 +1602,6 @@ class Store:
                 " FROM episodes_fts f"
                 " JOIN episodes e ON e.id = f.episode_id"
                 " WHERE episodes_fts MATCH ?"
-                f" AND {not_retracted_e} AND {not_forgotten_e}"
                 + scope_sql
                 + " ORDER BY bm25_score DESC, f.episode_id ASC LIMIT ?",
                 params,

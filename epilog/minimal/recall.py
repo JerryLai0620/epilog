@@ -24,7 +24,7 @@ from ..scoring import (
 from ..situations import CANONICAL_SITUATIONS, normalise_situation_class
 from ..store import episode_readable
 from ..synonyms import expand_set
-from ..vectors import cosine
+from ..vectors import HAS_NUMPY, CenteredVectors, cosine
 from .contracts import Evidence
 
 SITUATIONS = (
@@ -228,7 +228,51 @@ def _semantic_hits(
 ) -> list[tuple[str, float]]:
     if k <= 0 or not vectors or not query_vec:
         return []
+    if isinstance(vectors, CenteredVectors):
+        return vectors.score_query(
+            query_vec,
+            floor=floor,
+            k=k,
+            subset_ids=(str(row.get("id") or "") for row in rows),
+        )
     scored: list[tuple[str, float]] = []
+    if HAS_NUMPY and len(rows) >= 8:
+        import numpy as _np
+
+        q = _np.asarray(query_vec, dtype=_np.float64)
+        q_dim = q.shape[0] if q.ndim == 1 else -1
+        q_norm = float(_np.linalg.norm(q)) if q_dim > 0 else 0.0
+        ids: list[str] = []
+        vecs: list[Any] = []
+        for row in rows:
+            episode_id = str(row.get("id") or "")
+            vec = vectors.get(episode_id)
+            if not vec or len(vec) != q_dim:
+                continue
+            ids.append(episode_id)
+            vecs.append(vec)
+        if not ids:
+            return []
+        if q_norm == 0.0:
+            if floor <= 0.0:
+                scored = [(eid, 0.0) for eid in ids]
+                scored.sort(key=lambda pair: (-pair[1], pair[0]))
+                return scored[:k]
+            return []
+        mat = _np.asarray(vecs, dtype=_np.float64)
+        norms = _np.linalg.norm(mat, axis=1)
+        dots = mat @ q
+        denom = norms * q_norm
+        with _np.errstate(divide="ignore", invalid="ignore"):
+            scores_arr = _np.where(denom == 0.0, 0.0, dots / denom)
+        _np.clip(scores_arr, -1.0, 1.0, out=scores_arr)
+        indices = _np.flatnonzero(scores_arr >= floor)
+        if indices.size == 0:
+            return []
+        vals = scores_arr[indices].tolist()
+        scored = [(ids[idx], float(val)) for idx, val in zip(indices.tolist(), vals)]
+        scored.sort(key=lambda pair: (-pair[1], pair[0]))
+        return scored[:k]
     for row in rows:
         episode_id = str(row.get("id") or "")
         vec = vectors.get(episode_id)
@@ -306,45 +350,21 @@ def _reciprocal_rank_fusion(
     return fused
 
 
-def recall(
-    candidates: Iterable[dict],
-    text: str,
+def _fuse_and_rank(
+    rows: list[dict],
+    by_id: dict[str, dict],
     *,
-    limit: int = 5,
-    min_score: float = 0.20,
-    fts_hits: Sequence[tuple[str, float]] | None = None,
-    fts_k: int = FTS_TOP_K,
-    vectors: Mapping[str, Any] | None = None,
-    query_vec: Sequence[float] | None = None,
-    semantic_floor: float = SEMANTIC_FLOOR,
-    semantic_k: int = SEMANTIC_TOP_K,
-    link_scores: Mapping[str, float] | None = None,
-    link_k: int = LINK_TOP_K,
-    rrf_k: int = RRF_K,
-    now: datetime | float | int | str | None = None,
-    decay_half_life_days: float = DECAY_HALF_LIFE_DAYS,
-    decay_floor: float = DECAY_FLOOR,
-    scoring: ScoringConfig | None = None,
-    cutoff: float | None = None,
+    want_situation: str,
+    query_domain: str,
+    lexical: list[tuple[Evidence, str, str]],
+    fts: list[tuple[str, float]],
+    semantic: list[tuple[str, float]],
+    links: list[tuple[str, float]],
+    limit: int,
+    now: datetime | float | int | str | None,
+    cfg: ScoringConfig,
+    cutoff: float | None,
 ) -> list[Evidence]:
-    """Return relevant Episodes ranked by the unified scoring pipeline."""
-    cfg = scoring or ScoringConfig(
-        decay_half_life_days=decay_half_life_days,
-        decay_floor=decay_floor,
-        rrf_k=rrf_k,
-    )
-    rows = list(candidates)
-    by_id = {str(row.get("id") or ""): row for row in rows}
-    want_situation = situation_of(text)
-    query_domain = detect_domain(text, situation_class=want_situation)
-    lexical = lexical_hits(rows, text, min_score=min_score)
-    fts = _fts_hits(rows, fts_hits or (), k=fts_k)
-    semantic = (
-        _semantic_hits(rows, vectors, query_vec, floor=semantic_floor, k=semantic_k)
-        if vectors and query_vec
-        else []
-    )
-    links = _link_hits(rows, link_scores or {}, k=link_k)
     if not fts and not semantic and not links:
         ranked_lexical: list[tuple[float, tuple[Evidence, str, str]]] = []
         for hit in lexical:
@@ -497,6 +517,61 @@ def recall(
         )
     out.sort(key=lambda item: (-item[0], _rank_key(item[1], want_situation)[1:]))
     return [ev for _, (ev, _, _) in out[:limit]]
+
+
+def recall(
+    candidates: Iterable[dict],
+    text: str,
+    *,
+    limit: int = 5,
+    min_score: float = 0.20,
+    fts_hits: Sequence[tuple[str, float]] | None = None,
+    fts_k: int = FTS_TOP_K,
+    vectors: Mapping[str, Any] | None = None,
+    query_vec: Sequence[float] | None = None,
+    semantic_floor: float = SEMANTIC_FLOOR,
+    semantic_k: int = SEMANTIC_TOP_K,
+    link_scores: Mapping[str, float] | None = None,
+    link_k: int = LINK_TOP_K,
+    rrf_k: int = RRF_K,
+    now: datetime | float | int | str | None = None,
+    decay_half_life_days: float = DECAY_HALF_LIFE_DAYS,
+    decay_floor: float = DECAY_FLOOR,
+    scoring: ScoringConfig | None = None,
+    cutoff: float | None = None,
+) -> list[Evidence]:
+    """Return relevant Episodes ranked by the unified scoring pipeline."""
+    cfg = scoring or ScoringConfig(
+        decay_half_life_days=decay_half_life_days,
+        decay_floor=decay_floor,
+        rrf_k=rrf_k,
+    )
+    rows = list(candidates)
+    by_id = {str(row.get("id") or ""): row for row in rows}
+    want_situation = situation_of(text)
+    query_domain = detect_domain(text, situation_class=want_situation)
+    lexical = lexical_hits(rows, text, min_score=min_score)
+    fts = _fts_hits(rows, fts_hits or (), k=fts_k)
+    semantic = (
+        _semantic_hits(rows, vectors, query_vec, floor=semantic_floor, k=semantic_k)
+        if vectors and query_vec
+        else []
+    )
+    links = _link_hits(rows, link_scores or {}, k=link_k)
+    return _fuse_and_rank(
+        rows,
+        by_id,
+        want_situation=want_situation,
+        query_domain=query_domain,
+        lexical=lexical,
+        fts=fts,
+        semantic=semantic,
+        links=links,
+        limit=limit,
+        now=now,
+        cfg=cfg,
+        cutoff=cutoff,
+    )
 
 
 RAW_LABEL = "[未摘要]"

@@ -18,6 +18,13 @@ try:  # pragma: no cover
 except Exception:  # noqa: BLE001
     _vectors = None
 
+try:  # pragma: no cover - optional accelerator; pure-Python fallback always preserved
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
+
+HAS_NUMPY: bool = _np is not None
+
 LINKER_ACTOR = "linker:v1"
 SEMANTIC_ACTOR = "linker:semantic-v1"
 SEMANTIC_MIN = 0.55
@@ -297,6 +304,350 @@ def _entity_df_cap(corpus_size: int) -> int:
     return max(ENTITY_DF_FLOOR, int(corpus_size * ENTITY_DF_RATIO))
 
 
+class _RowView:
+    """Pre-extracted episode fields to avoid repeated Mapping/regex checks in O(N^2) loops."""
+
+    __slots__ = (
+        "ep_id",
+        "ts",
+        "tags",
+        "situation_class",
+        "chat",
+        "kind",
+        "title",
+        "is_template_title",
+        "title_tokens",
+        "entities",
+    )
+
+    def __init__(self, row: Any, entity_sets: Mapping[str, set[str]] | None = None) -> None:
+        if isinstance(row, dict):
+            raw_id = row.get("id")
+            raw_ts = row.get("ts")
+            raw_tags = row.get("tags")
+            raw_class = row.get("situation_class")
+            raw_chat = row.get("chat")
+            raw_kind = row.get("kind")
+            raw_title = row.get("title")
+        else:
+            raw_id = _get(row, "id")
+            raw_ts = _get(row, "ts")
+            raw_tags = _get(row, "tags")
+            raw_class = _get(row, "situation_class")
+            raw_chat = _get(row, "chat")
+            raw_kind = _get(row, "kind")
+            raw_title = _get(row, "title")
+
+        ep_id = "" if raw_id is None else str(raw_id).strip()
+        self.ep_id = ep_id
+        self.ts = _parse_ts(raw_ts)
+        tags_str = "" if raw_tags is None else str(raw_tags)
+        tags: set[str] = set()
+        if tags_str:
+            for part in tags_str.replace(";", ",").split(","):
+                token = part.strip().lower()
+                if token and token not in _CONTAINER_TAGS:
+                    tags.add(token)
+        self.tags = tags
+        self.situation_class = "" if raw_class is None else str(raw_class).strip()
+        self.chat = "" if raw_chat is None else str(raw_chat).strip()
+        self.kind = "" if raw_kind is None else str(raw_kind).strip()
+        title = "" if raw_title is None else str(raw_title)
+        self.title = title
+        self.is_template_title = bool(_TEMPLATE_TITLE.match(title))
+        self.title_tokens = set() if self.is_template_title else _title_tokens(title)
+        if entity_sets is not None and ep_id in entity_sets:
+            self.entities = entity_sets[ep_id]
+        else:
+            self.entities = extract_entities(row)
+
+
+def _precompute_semantic_hits_numpy(
+    views: Sequence[_RowView],
+    vectors: Mapping[str, Any],
+    centered: Mapping[str, Sequence[float]],
+    *,
+    semantic_min: float,
+    semantic_top_k: int,
+) -> dict[str, dict[str, dict[str, Any]]] | None:
+    """Compute pairwise semantic top-k hits for older rows via ``cm @ cm.T``."""
+    if not HAS_NUMPY or not vectors or not centered:
+        return None
+    limit = max(0, int(semantic_top_k))
+    if limit <= 0:
+        return {}
+
+    vec_ids: list[str] = []
+    c_rows: list[Any] = []
+    r_rows: list[Any] = []
+    dim: int | None = None
+    for v in views:
+        eid = v.ep_id
+        if not eid or eid not in centered or eid not in vectors:
+            continue
+        cv = centered[eid]
+        rv = vectors[eid]
+        try:
+            clen = len(cv)
+            rlen = len(rv)
+        except TypeError:
+            continue
+        if clen == 0 or rlen == 0:
+            continue
+        if dim is None:
+            dim = clen
+        elif clen != dim or rlen != dim:
+            return None
+        vec_ids.append(eid)
+        c_rows.append(cv)
+        r_rows.append(rv)
+
+    n = len(vec_ids)
+    if n < 2:
+        return {}
+
+    cm = _np.asarray(c_rows, dtype=_np.float64)
+    c_norms = _np.linalg.norm(cm, axis=1, keepdims=True)
+    cm_safe = _np.where(c_norms == 0.0, 0.0, cm / _np.where(c_norms == 0.0, 1.0, c_norms))
+
+    rm = _np.asarray(r_rows, dtype=_np.float64)
+    r_norms = _np.linalg.norm(rm, axis=1, keepdims=True)
+    rm_safe = _np.where(r_norms == 0.0, 0.0, rm / _np.where(r_norms == 0.0, 1.0, r_norms))
+
+    centered_sim = cm_safe @ cm_safe.T
+    _np.clip(centered_sim, -1.0, 1.0, out=centered_sim)
+
+    by_from: dict[str, dict[str, dict[str, Any]]] = {}
+    for i in range(n - 1):
+        row_scores = centered_sim[i, i + 1 :]
+        above = _np.flatnonzero(row_scores >= semantic_min)
+        if above.size == 0:
+            continue
+        candidates = [
+            (float(row_scores[offset]), vec_ids[i + 1 + offset], i + 1 + offset)
+            for offset in above.tolist()
+        ]
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        hits: dict[str, dict[str, Any]] = {}
+        rm_i = rm_safe[i]
+        for rank, (score, other_id, j) in enumerate(candidates[:limit], 1):
+            raw = float(_np.dot(rm_i, rm_safe[j]))
+            raw = max(-1.0, min(1.0, raw))
+            hits[other_id] = _suggestion(
+                other_id,
+                "semantic",
+                score,
+                {"cosine_centered": _round(score), "cosine_raw": _round(raw), "rank": rank},
+            )
+        if hits:
+            by_from[vec_ids[i]] = hits
+    return by_from
+
+
+def _suggest_links_views(
+    ep: _RowView,
+    others: Sequence[_RowView],
+    *,
+    vectors: Mapping[str, Any],
+    centered: Mapping[str, Any],
+    clock: datetime | None,
+    semantic_min: float,
+    semantic_top_k: int,
+    entity_min: float,
+    entity_top_k: int,
+    entity_df: Mapping[str, int] | None,
+    corpus_size: int | None,
+    same_thread_seconds: int,
+    precomputed_semantic: dict[str, dict[str, Any]] | None = None,
+) -> list[dict]:
+    ep_id = ep.ep_id
+    if not ep_id:
+        return []
+    ep_ts = ep.ts
+    if clock is not None and ep_ts is not None and ep_ts > clock:
+        return []
+
+    ep_tags = ep.tags
+    ep_class = ep.situation_class
+    ep_chat = ep.chat
+    ep_kind = ep.kind
+    ep_entities = ep.entities
+
+    df_cap: int | None = None
+    allowed_entities: set[str] | None = None
+    if entity_df is not None:
+        size = corpus_size if corpus_size is not None else len(others) + 1
+        df_cap = _entity_df_cap(max(1, int(size)))
+        allowed_entities = {
+            entity for entity in ep_entities if int(entity_df.get(entity, 0)) <= df_cap
+        }
+
+    eligible: list[_RowView] = []
+    for other in others:
+        other_id = other.ep_id
+        if not other_id or other_id == ep_id:
+            continue
+        if clock is not None and other.ts is not None and other.ts > clock:
+            continue
+        eligible.append(other)
+
+    if precomputed_semantic is not None:
+        semantic_hits = precomputed_semantic
+    else:
+        semantic_hits = {}
+        ep_vec = vectors.get(ep_id)
+        if ep_vec is not None and centered and ep_id in centered:
+            limit = max(0, int(semantic_top_k))
+            if HAS_NUMPY and limit > 0 and len(eligible) >= 8:
+                c_ep = _np.asarray(centered[ep_id], dtype=_np.float64)
+                c_ep_norm = float(_np.linalg.norm(c_ep))
+                r_ep = _np.asarray(ep_vec, dtype=_np.float64)
+                r_ep_norm = float(_np.linalg.norm(r_ep))
+                c_dim = c_ep.shape[0] if c_ep.ndim == 1 else -1
+                cand_ids: list[str] = []
+                cand_c: list[Any] = []
+                for other in eligible:
+                    if other.ep_id not in centered:
+                        continue
+                    cv = centered[other.ep_id]
+                    if len(cv) != c_dim:
+                        continue
+                    cand_ids.append(other.ep_id)
+                    cand_c.append(cv)
+                if cand_ids and c_ep_norm > 0.0:
+                    mat = _np.asarray(cand_c, dtype=_np.float64)
+                    norms = _np.linalg.norm(mat, axis=1)
+                    dots = mat @ c_ep
+                    denom = norms * c_ep_norm
+                    with _np.errstate(divide="ignore", invalid="ignore"):
+                        scores_arr = _np.where(denom == 0.0, 0.0, dots / denom)
+                    _np.clip(scores_arr, -1.0, 1.0, out=scores_arr)
+                    above = _np.flatnonzero(scores_arr >= semantic_min)
+                    if above.size > 0:
+                        scored_np = [
+                            (float(scores_arr[idx]), cand_ids[idx])
+                            for idx in above.tolist()
+                        ]
+                        scored_np.sort(key=lambda item: (-item[0], item[1]))
+                        for rank, (score, other_id) in enumerate(scored_np[:limit], 1):
+                            raw = _safe_cosine(ep_vec, vectors.get(other_id)) if r_ep_norm > 0.0 else 0.0
+                            semantic_hits[other_id] = _suggestion(
+                                other_id,
+                                "semantic",
+                                score,
+                                {"cosine_centered": _round(score), "cosine_raw": _round(raw), "rank": rank},
+                            )
+            else:
+                scored: list[tuple[float, float, str]] = []
+                c_ep_py = centered[ep_id]
+                for other in eligible:
+                    other_id = other.ep_id
+                    if other_id not in centered:
+                        continue
+                    raw = _safe_cosine(ep_vec, vectors.get(other_id))
+                    score = _safe_cosine(c_ep_py, centered[other_id])
+                    scored.append((score, raw, other_id))
+                scored.sort(key=lambda item: (-item[0], item[2]))
+                for rank, (score, raw, other_id) in enumerate(scored, 1):
+                    if rank > limit:
+                        break
+                    if score < semantic_min:
+                        continue
+                    semantic_hits[other_id] = _suggestion(
+                        other_id,
+                        "semantic",
+                        score,
+                        {"cosine_centered": _round(score), "cosine_raw": _round(raw), "rank": rank},
+                    )
+
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    ep_can_supersede = bool(ep_kind and ep_ts is not None and not ep.is_template_title)
+    ep_title_tokens = ep.title_tokens
+
+    for other in eligible:
+        other_id = other.ep_id
+
+        if other_id in semantic_hits:
+            found[(other_id, "semantic")] = semantic_hits[other_id]
+
+        other_tags = other.tags
+        if ep_tags and other_tags:
+            shared = ep_tags & other_tags
+            if shared:
+                score = len(shared) / len(ep_tags | other_tags)
+                if score > 0:
+                    found[(other_id, "shared_tag")] = _suggestion(
+                        other_id,
+                        "shared_tag",
+                        score,
+                        {
+                            "tags": sorted(shared),
+                            "from_class": ep_class,
+                            "to_class": other.situation_class,
+                        },
+                    )
+
+        other_ts = other.ts
+        if (
+            same_thread_seconds > 0
+            and ep_chat
+            and ep_chat == other.chat
+            and ep_ts is not None
+            and other_ts is not None
+        ):
+            delta = abs((ep_ts - other_ts).total_seconds())
+            if delta <= same_thread_seconds:
+                score = 1.0 - delta / same_thread_seconds
+                found[(other_id, "same_thread")] = _suggestion(
+                    other_id,
+                    "same_thread",
+                    score,
+                    {"hours_apart": _round(delta / 3600), "chat": ep_chat},
+                )
+
+        other_entities = other.entities
+        if ep_entities and other_entities:
+            shared_entities = ep_entities & other_entities
+            if allowed_entities is not None:
+                shared_entities &= allowed_entities
+            if shared_entities:
+                score = len(shared_entities) / min(len(ep_entities), len(other_entities))
+                if score >= entity_min:
+                    evidence = {"entities": sorted(shared_entities)[:8], "shared": len(shared_entities)}
+                    if df_cap is not None:
+                        evidence["df_max"] = df_cap
+                    found[(other_id, "entity")] = _suggestion(other_id, "entity", score, evidence)
+
+        if (
+            ep_can_supersede
+            and ep_kind == other.kind
+            and other_ts is not None
+            and ep_ts > other_ts
+            and not other.is_template_title
+        ):
+            score = _jaccard(ep_title_tokens, other.title_tokens)
+            if score >= TITLE_MIN_SCORE:
+                found[(other_id, "supersedes")] = _suggestion(
+                    other_id,
+                    "supersedes",
+                    score,
+                    {"title_jaccard": _round(score), "kind": ep_kind},
+                )
+
+    entity_hits = [(key, item) for key, item in found.items() if item["relation"] == "entity"]
+    if len(entity_hits) > max(0, int(entity_top_k)):
+        entity_hits.sort(key=lambda pair: (-pair[1]["score"], pair[1]["to_episode_id"]))
+        keep = {key for key, _item in entity_hits[: max(0, int(entity_top_k))]}
+        for key, _item in entity_hits:
+            if key not in keep:
+                del found[key]
+
+    return sorted(
+        found.values(),
+        key=lambda item: (-item["score"], item["relation"], item["to_episode_id"]),
+    )
+
+
 def suggest_links(
     ep: Any,
     others: Iterable[Any],
@@ -312,157 +663,29 @@ def suggest_links(
     entity_sets: Mapping[str, set[str]] | None = None,
     centered: Mapping[str, list[float]] | None = None,
 ) -> list[dict]:
-    ep_id = _episode_id(ep)
-    if not ep_id:
+    ep_view = _RowView(ep, entity_sets)
+    if not ep_view.ep_id:
         return []
-    others = list(others)
     clock = _as_dt(now)
-    ep_ts = _parse_ts(_get(ep, "ts"))
-    if clock is not None and ep_ts is not None and ep_ts > clock:
+    if clock is not None and ep_view.ts is not None and ep_view.ts > clock:
         return []
-
-    ep_tags = _tags(ep)
-    ep_class = _get(ep, "situation_class").strip()
-    ep_chat = _get(ep, "chat").strip()
-    ep_kind = _get(ep, "kind").strip()
-    ep_title = _get(ep, "title")
-    vectors = vectors or {}
-    ep_vec = vectors.get(ep_id)
+    other_views = [_RowView(other, entity_sets) for other in others]
+    vec_map = vectors or {}
     if centered is None:
-        centered = _centered_vectors(vectors)
-
-    sets = entity_sets or {}
-    ep_entities = sets.get(ep_id)
-    if ep_entities is None:
-        ep_entities = extract_entities(ep)
-
-    df_cap: int | None = None
-    allowed_entities: set[str] | None = None
-    if entity_df is not None:
-        size = corpus_size if corpus_size is not None else len(others) + 1
-        df_cap = _entity_df_cap(max(1, int(size)))
-        allowed_entities = {
-            entity for entity in ep_entities if int(entity_df.get(entity, 0)) <= df_cap
-        }
-
-    semantic_hits: dict[str, dict[str, Any]] = {}
-    if ep_vec is not None and centered and ep_id in centered:
-        scored: list[tuple[float, float, str]] = []
-        for other in others:
-            other_id = _episode_id(other)
-            if not other_id or other_id == ep_id or other_id not in centered:
-                continue
-            other_ts = _parse_ts(_get(other, "ts"))
-            if clock is not None and other_ts is not None and other_ts > clock:
-                continue
-            raw = _safe_cosine(ep_vec, vectors.get(other_id))
-            score = _safe_cosine(centered[ep_id], centered[other_id])
-            scored.append((score, raw, other_id))
-        scored.sort(key=lambda item: (-item[0], item[2]))
-        limit = max(0, int(semantic_top_k))
-        for rank, (score, raw, other_id) in enumerate(scored, 1):
-            if rank > limit:
-                break
-            if score < semantic_min:
-                continue
-            semantic_hits[other_id] = _suggestion(
-                other_id,
-                "semantic",
-                score,
-                {"cosine_centered": _round(score), "cosine_raw": _round(raw), "rank": rank},
-            )
-
-    found: dict[tuple[str, str], dict[str, Any]] = {}
-    same_thread_seconds = _same_thread_seconds()
-    for other in others:
-        other_id = _episode_id(other)
-        if not other_id or other_id == ep_id:
-            continue
-        other_ts = _parse_ts(_get(other, "ts"))
-        if clock is not None and other_ts is not None and other_ts > clock:
-            continue
-
-        if other_id in semantic_hits:
-            found[(other_id, "semantic")] = semantic_hits[other_id]
-
-        other_tags = _tags(other)
-        shared = ep_tags & other_tags
-        if shared:
-            score = _jaccard(ep_tags, other_tags)
-            if score > 0:
-                found[(other_id, "shared_tag")] = _suggestion(
-                    other_id,
-                    "shared_tag",
-                    score,
-                    {
-                        "tags": sorted(shared),
-                        "from_class": ep_class,
-                        "to_class": _get(other, "situation_class").strip(),
-                    },
-                )
-
-        other_chat = _get(other, "chat").strip()
-        if (
-            same_thread_seconds > 0
-            and ep_chat
-            and ep_chat == other_chat
-            and ep_ts is not None
-            and other_ts is not None
-        ):
-            delta = abs((ep_ts - other_ts).total_seconds())
-            if delta <= same_thread_seconds:
-                score = 1.0 - delta / same_thread_seconds
-                found[(other_id, "same_thread")] = _suggestion(
-                    other_id,
-                    "same_thread",
-                    score,
-                    {"hours_apart": _round(delta / 3600), "chat": ep_chat},
-                )
-
-        other_entities = sets.get(other_id)
-        if other_entities is None:
-            other_entities = extract_entities(other)
-        shared_entities = ep_entities & other_entities
-        if allowed_entities is not None:
-            shared_entities &= allowed_entities
-        if ep_entities and other_entities and shared_entities:
-            score = len(shared_entities) / min(len(ep_entities), len(other_entities))
-            if score >= entity_min:
-                evidence = {"entities": sorted(shared_entities)[:8], "shared": len(shared_entities)}
-                if df_cap is not None:
-                    evidence["df_max"] = df_cap
-                found[(other_id, "entity")] = _suggestion(other_id, "entity", score, evidence)
-
-        other_kind = _get(other, "kind").strip()
-        other_title = _get(other, "title")
-        if (
-            ep_kind
-            and ep_kind == other_kind
-            and ep_ts is not None
-            and other_ts is not None
-            and ep_ts > other_ts
-            and not _TEMPLATE_TITLE.match(ep_title)
-            and not _TEMPLATE_TITLE.match(other_title)
-        ):
-            score = _title_similarity(ep_title, other_title)
-            if score >= TITLE_MIN_SCORE:
-                found[(other_id, "supersedes")] = _suggestion(
-                    other_id,
-                    "supersedes",
-                    score,
-                    {"title_jaccard": _round(score), "kind": ep_kind},
-                )
-
-    entity_hits = [(key, item) for key, item in found.items() if item["relation"] == "entity"]
-    entity_hits.sort(key=lambda pair: (-pair[1]["score"], pair[1]["to_episode_id"]))
-    keep = {key for key, _item in entity_hits[: max(0, int(entity_top_k))]}
-    for key in [key for key in found if found[key]["relation"] == "entity"]:
-        if key not in keep:
-            del found[key]
-
-    return sorted(
-        found.values(),
-        key=lambda item: (-item["score"], item["relation"], item["to_episode_id"]),
+        centered = _centered_vectors(vec_map)
+    return _suggest_links_views(
+        ep_view,
+        other_views,
+        vectors=vec_map,
+        centered=centered,
+        clock=clock,
+        semantic_min=semantic_min,
+        semantic_top_k=semantic_top_k,
+        entity_min=entity_min,
+        entity_top_k=entity_top_k,
+        entity_df=entity_df,
+        corpus_size=corpus_size,
+        same_thread_seconds=_same_thread_seconds(),
     )
 
 
@@ -605,40 +828,54 @@ def build_links(
     scanned_rows = len(rows)
     if gate is not None:
         rows = [row for row in rows if _episode_id(row) in gate]
+    views = [_RowView(row) for row in rows]
     vectors = _load_vectors(store)
     if vectors:
-        visible = {_episode_id(row) for row in rows}
+        visible = {v.ep_id for v in views}
         vectors = {key: value for key, value in vectors.items() if key in visible}
     centered = _centered_vectors(vectors)
-    entity_sets = {_episode_id(row): extract_entities(row) for row in rows}
     entity_df: Counter[str] = Counter()
-    for entities in entity_sets.values():
-        entity_df.update(entities)
+    for view in views:
+        entity_df.update(view.entities)
     existing = _existing_link_keys(store)
     threshold = float(min_score)
-    corpus_size = len(rows)
+    corpus_size = len(views)
+    same_thread_seconds = _same_thread_seconds()
+
+    precomputed_sem = _precompute_semantic_hits_numpy(
+        views,
+        vectors,
+        centered,
+        semantic_min=semantic_min,
+        semantic_top_k=semantic_top_k,
+    )
 
     planned: list[dict[str, Any]] = []
     planned_keys: set[tuple[str, str, str]] = set()
     scanned = 0
     skipped = 0
 
-    for index, ep in enumerate(rows):
+    for index, ep_view in enumerate(views):
         scanned += 1
-        ep_id = _episode_id(ep)
-        older = rows[index + 1 :]
-        for item in suggest_links(
-            ep,
+        ep_id = ep_view.ep_id
+        older = views[index + 1 :]
+        sem_for_ep = (
+            precomputed_sem.get(ep_id, {}) if precomputed_sem is not None else None
+        )
+        for item in _suggest_links_views(
+            ep_view,
             older,
             vectors=vectors,
             centered=centered,
+            clock=None,
             entity_df=entity_df,
             corpus_size=corpus_size,
-            entity_sets=entity_sets,
             semantic_min=semantic_min,
             semantic_top_k=semantic_top_k,
             entity_min=entity_min,
             entity_top_k=entity_top_k,
+            same_thread_seconds=same_thread_seconds,
+            precomputed_semantic=sem_for_ep,
         ):
             if relations is not None and item["relation"] not in relations:
                 continue

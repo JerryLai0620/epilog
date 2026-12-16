@@ -1,16 +1,179 @@
-"""Pure-stdlib Episode embedding storage and centered-cosine similarity."""
+"""Episode embedding storage and centered-cosine similarity (optional NumPy fast path)."""
 from __future__ import annotations
 
 import hashlib
 import math
 import struct
+import threading
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Sequence
 
 from .episode import parse_anchors
 
+try:  # pragma: no cover - optional accelerator; pure-Python fallback always preserved
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
+
+HAS_NUMPY: bool = _np is not None
+
 EMBED_MODEL = "intfloat/multilingual-e5-small"
 EMBED_DIM = 384
+
+_CACHE_LOCK = threading.RLock()
+# Per-DB write generation counter incremented on every embedding mutation.
+_DB_WRITE_GEN: dict[str, int] = {}
+# Last observed PRAGMA data_version per connection id (detects external writes).
+_CONN_DATA_VERSION: dict[int, int] = {}
+# Cached centered corpora keyed by (db_key, model) -> (version_tuple, CenteredVectors, mean).
+_CORPUS_CACHE: dict[
+    tuple[str, str], tuple[tuple[int, int, int, str], "CenteredVectors", list[float]]
+] = {}
+_MAX_CACHED_CORPORA = 32
+_MAX_TRACKED_CONNS = 256
+
+
+class CenteredVectors(Mapping[str, list[float]]):
+    """Read-only mapping of centered unit vectors with an optional NumPy matrix backing."""
+
+    __slots__ = ("ids", "id_to_index", "matrix", "_dict")
+
+    def __init__(
+        self,
+        ids: Sequence[str],
+        *,
+        matrix: Any = None,
+        vectors: dict[str, list[float]] | None = None,
+    ) -> None:
+        self.ids: tuple[str, ...] = tuple(str(i) for i in ids)
+        self.id_to_index: dict[str, int] = {eid: idx for idx, eid in enumerate(self.ids)}
+        self.matrix = matrix
+        self._dict: dict[str, list[float]] | None = vectors
+
+    def __getitem__(self, key: str) -> list[float]:
+        if self._dict is not None:
+            return self._dict[key]
+        idx = self.id_to_index[key]
+        return self.matrix[idx].tolist()
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.ids)
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.id_to_index
+
+    def as_dict(self) -> dict[str, list[float]]:
+        if self._dict is None:
+            if self.matrix is not None and len(self.ids):
+                rows = self.matrix.tolist()
+                self._dict = dict(zip(self.ids, rows))
+            else:
+                self._dict = {}
+        return self._dict
+
+    def score_query(
+        self,
+        query_vec: Sequence[float],
+        *,
+        floor: float = -1.0,
+        k: int = 0,
+        exclude: Iterable[str] = (),
+        subset_ids: Iterable[str] | None = None,
+    ) -> list[tuple[str, float]]:
+        """Score a query vector against all (or a subset of) centered unit vectors."""
+        if not self.ids or not query_vec:
+            return []
+        excluded = {str(item) for item in exclude} if exclude else set()
+        if HAS_NUMPY and self.matrix is not None:
+            q = _np.asarray(query_vec, dtype=_np.float64)
+            if q.ndim != 1 or q.shape[0] != self.matrix.shape[1]:
+                return []
+            q_norm = float(_np.linalg.norm(q))
+            if q_norm == 0.0:
+                if floor > 0.0:
+                    return []
+                q_unit = q
+            else:
+                q_unit = q / q_norm
+            if subset_ids is not None:
+                sub_indices: list[int] = []
+                sub_eids: list[str] = []
+                seen: set[str] = set()
+                for raw_id in subset_ids:
+                    eid = str(raw_id)
+                    if not eid or eid in seen or eid in excluded:
+                        continue
+                    idx = self.id_to_index.get(eid)
+                    if idx is not None:
+                        seen.add(eid)
+                        sub_indices.append(idx)
+                        sub_eids.append(eid)
+                if not sub_indices:
+                    return []
+                scores_arr = self.matrix[sub_indices] @ q_unit
+                _np.clip(scores_arr, -1.0, 1.0, out=scores_arr)
+                scored = [
+                    (eid, float(s))
+                    for eid, s in zip(sub_eids, scores_arr.tolist())
+                    if s >= floor
+                ]
+            else:
+                scores_arr = self.matrix @ q_unit
+                _np.clip(scores_arr, -1.0, 1.0, out=scores_arr)
+                mask = scores_arr >= floor
+                indices = _np.flatnonzero(mask)
+                if indices.size == 0:
+                    return []
+                if excluded:
+                    scored = [
+                        (self.ids[idx], float(scores_arr[idx]))
+                        for idx in indices.tolist()
+                        if self.ids[idx] not in excluded
+                    ]
+                else:
+                    vals = scores_arr[indices].tolist()
+                    scored = [
+                        (self.ids[idx], float(val))
+                        for idx, val in zip(indices.tolist(), vals)
+                    ]
+            scored.sort(key=lambda pair: (-pair[1], pair[0]))
+            return scored[:k] if k > 0 else scored
+
+        # Pure-Python fallback
+        vec_map = self.as_dict()
+        scored_py: list[tuple[str, float]] = []
+        if subset_ids is not None:
+            seen_py: set[str] = set()
+            for raw_id in subset_ids:
+                eid = str(raw_id)
+                if not eid or eid in seen_py or eid in excluded:
+                    continue
+                vec = vec_map.get(eid)
+                if not vec:
+                    continue
+                seen_py.add(eid)
+                try:
+                    score = cosine(query_vec, vec)
+                except ValueError:
+                    continue
+                if score >= floor:
+                    scored_py.append((eid, score))
+        else:
+            for eid, vec in vec_map.items():
+                if eid in excluded:
+                    continue
+                try:
+                    score = cosine(query_vec, vec)
+                except ValueError:
+                    continue
+                if score >= floor:
+                    scored_py.append((eid, score))
+        scored_py.sort(key=lambda pair: (-pair[1], pair[0]))
+        return scored_py[:k] if k > 0 else scored_py
 
 
 def _field(ep: Any, name: str, default: str = "") -> str:
@@ -60,6 +223,8 @@ def text_hash(text: str) -> str:
 
 
 def pack_vector(vec: Iterable[float]) -> bytes:
+    if HAS_NUMPY and isinstance(vec, _np.ndarray):
+        return _np.asarray(vec, dtype="<f4").tobytes()
     values = [float(x) for x in vec]
     return struct.pack(f"<{len(values)}f", *values)
 
@@ -69,11 +234,21 @@ def unpack_vector(blob: bytes) -> list[float]:
         return []
     if len(blob) % 4 != 0:
         raise ValueError(f"vector blob length {len(blob)} is not a multiple of 4")
+    if HAS_NUMPY:
+        return _np.frombuffer(blob, dtype="<f4").astype(_np.float64).tolist()
     count = len(blob) // 4
     return list(struct.unpack(f"<{count}f", blob))
 
 
 def normalize(vec: Iterable[float]) -> list[float]:
+    if HAS_NUMPY:
+        arr = _np.asarray(list(vec) if not isinstance(vec, (list, tuple, _np.ndarray)) else vec, dtype=_np.float64)
+        if arr.size == 0:
+            return []
+        norm = float(_np.linalg.norm(arr))
+        if norm == 0.0:
+            return [0.0] * int(arr.size)
+        return (arr / norm).tolist()
     values = [float(x) for x in vec]
     norm = math.sqrt(sum(x * x for x in values))
     if norm == 0.0:
@@ -84,6 +259,15 @@ def normalize(vec: Iterable[float]) -> list[float]:
 def cosine(a: Sequence[float], b: Sequence[float]) -> float:
     if len(a) != len(b):
         raise ValueError(f"vector dimensions differ: {len(a)} != {len(b)}")
+    if HAS_NUMPY and (isinstance(a, _np.ndarray) or isinstance(b, _np.ndarray) or len(a) >= 64):
+        va = _np.asarray(a, dtype=_np.float64)
+        vb = _np.asarray(b, dtype=_np.float64)
+        na = float(_np.dot(va, va))
+        nb = float(_np.dot(vb, vb))
+        if na == 0.0 or nb == 0.0:
+            return 0.0
+        score = float(_np.dot(va, vb)) / math.sqrt(na * nb)
+        return max(-1.0, min(1.0, score))
     dot = 0.0
     norm_a = 0.0
     norm_b = 0.0
@@ -101,6 +285,53 @@ def cosine(a: Sequence[float], b: Sequence[float]) -> float:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _conn_db_key(conn: Any) -> str:
+    """Stable identifier for the SQLite database backing ``conn``."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        for row in rows:
+            name = row[1] if len(row) > 1 else ""
+            if name == "main":
+                filename = str(row[2] or "").strip() if len(row) > 2 else ""
+                if filename:
+                    return f"file:{filename}"
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    return f"mem:{id(conn)}"
+
+
+def _conn_data_version(conn: Any) -> int:
+    try:
+        row = conn.execute("PRAGMA data_version").fetchone()
+        return int(row[0]) if row is not None else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def bump_embedding_write_gen(conn: Any) -> int:
+    """Increment the in-process write generation for ``conn``'s database."""
+    db_key = _conn_db_key(conn)
+    with _CACHE_LOCK:
+        gen = _DB_WRITE_GEN.get(db_key, 0) + 1
+        _DB_WRITE_GEN[db_key] = gen
+        return gen
+
+
+def invalidate_embedding_cache(conn: Any | None = None) -> None:
+    """Drop cached centered corpora (all or for a specific connection's DB)."""
+    with _CACHE_LOCK:
+        if conn is None:
+            _CORPUS_CACHE.clear()
+            _DB_WRITE_GEN.clear()
+            _CONN_DATA_VERSION.clear()
+            return
+        db_key = _conn_db_key(conn)
+        _DB_WRITE_GEN[db_key] = _DB_WRITE_GEN.get(db_key, 0) + 1
+        for key in [k for k in _CORPUS_CACHE if k[0] == db_key]:
+            _CORPUS_CACHE.pop(key, None)
 
 
 def save_embedding(
@@ -126,6 +357,28 @@ def save_embedding(
             str(now) if now is not None else _now_iso(),
         ),
     )
+    bump_embedding_write_gen(conn)
+
+
+def delete_embedding(
+    conn: Any,
+    episode_id: str,
+    *,
+    model: str | None = None,
+) -> int:
+    """Delete stored embedding(s) for ``episode_id`` and invalidate vector cache."""
+    if model is not None:
+        cur = conn.execute(
+            "DELETE FROM episode_embeddings WHERE episode_id=? AND model=?",
+            (str(episode_id), str(model)),
+        )
+    else:
+        cur = conn.execute(
+            "DELETE FROM episode_embeddings WHERE episode_id=?",
+            (str(episode_id),),
+        )
+    bump_embedding_write_gen(conn)
+    return int(cur.rowcount or 0)
 
 
 def load_embeddings(conn: Any, *, model: str = EMBED_MODEL) -> dict[str, list[float]]:
@@ -136,8 +389,118 @@ def load_embeddings(conn: Any, *, model: str = EMBED_MODEL) -> dict[str, list[fl
     return {str(row[0]): unpack_vector(bytes(row[1])) for row in rows}
 
 
-def center_corpus(vectors: Mapping[str, Any]) -> tuple[dict[str, list[float]], list[float]]:
-    """Mean-center and L2-normalize a corpus; return ``(centered, mean)``."""
+def _center_matrix_numpy(ids: list[str], mat: Any) -> tuple[CenteredVectors, list[float]]:
+    mean_arr = mat.mean(axis=0)
+    shifted = mat - mean_arr
+    norms = _np.linalg.norm(shifted, axis=1, keepdims=True)
+    safe_norms = _np.where(norms == 0.0, 1.0, norms)
+    normalized = shifted / safe_norms
+    # Zero out rows that had zero norm so they stay exact 0.0
+    zero_mask = norms[:, 0] == 0.0
+    if bool(_np.any(zero_mask)):
+        normalized[zero_mask] = 0.0
+    return CenteredVectors(ids, matrix=normalized), mean_arr.tolist()
+
+
+def load_centered_corpus(
+    conn: Any,
+    *,
+    model: str = EMBED_MODEL,
+) -> tuple[CenteredVectors, list[float]]:
+    """Load, mean-center, and cache embeddings using ``(data_version, write_gen)``."""
+    model_str = str(model)
+    db_key = _conn_db_key(conn)
+    dv = _conn_data_version(conn)
+    conn_id = id(conn)
+
+    # Cheap metadata fingerprint alongside (data_version, write_gen) to catch
+    # both raw SQL mutations and brand-new connections observing external updates.
+    try:
+        meta_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(updated_at), '')"
+            " FROM episode_embeddings WHERE model=?",
+            (model_str,),
+        ).fetchone()
+        if meta_row is None:
+            row_count, max_rowid, max_updated = 0, 0, ""
+        else:
+            row_count = int(meta_row[0] or 0)
+            max_rowid = int(meta_row[1] or 0)
+            max_updated = str(meta_row[2] or "")
+    except Exception:  # noqa: BLE001
+        return CenteredVectors(()), []
+
+    with _CACHE_LOCK:
+        prev_dv = _CONN_DATA_VERSION.get(conn_id)
+        if prev_dv is not None and dv != prev_dv:
+            # Another connection committed to this DB; bump process-wide write_gen.
+            _DB_WRITE_GEN[db_key] = _DB_WRITE_GEN.get(db_key, 0) + 1
+        _CONN_DATA_VERSION[conn_id] = dv
+        if len(_CONN_DATA_VERSION) > _MAX_TRACKED_CONNS:
+            _CONN_DATA_VERSION.clear()
+            _CONN_DATA_VERSION[conn_id] = dv
+
+        write_gen = _DB_WRITE_GEN.get(db_key, 0)
+        version = (write_gen, row_count, max_rowid, max_updated)
+        cache_key = (db_key, model_str)
+        cached = _CORPUS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == version:
+            return cached[1], cached[2]
+
+    if row_count == 0:
+        empty = CenteredVectors(())
+        with _CACHE_LOCK:
+            _CORPUS_CACHE[cache_key] = (version, empty, [])
+        return empty, []
+
+    rows = conn.execute(
+        "SELECT episode_id, vector FROM episode_embeddings WHERE model=?",
+        (model_str,),
+    ).fetchall()
+    if not rows:
+        empty = CenteredVectors(())
+        with _CACHE_LOCK:
+            _CORPUS_CACHE[cache_key] = (version, empty, [])
+        return empty, []
+
+    if HAS_NUMPY:
+        ids: list[str] = []
+        blobs: list[bytes] = []
+        byte_len: int | None = None
+        valid = True
+        for row in rows:
+            blob = bytes(row[1])
+            blen = len(blob)
+            if blen == 0 or blen % 4 != 0:
+                valid = False
+                break
+            if byte_len is None:
+                byte_len = blen
+            elif blen != byte_len:
+                valid = False
+                break
+            ids.append(str(row[0]))
+            blobs.append(blob)
+        if valid and byte_len is not None and ids:
+            dim = byte_len // 4
+            buf = b"".join(blobs)
+            mat = _np.frombuffer(buf, dtype="<f4").reshape(len(ids), dim).astype(_np.float64)
+            centered, mean = _center_matrix_numpy(ids, mat)
+        else:
+            centered, mean = CenteredVectors(()), []
+    else:
+        raw = {str(row[0]): unpack_vector(bytes(row[1])) for row in rows}
+        centered_dict, mean = _center_corpus_python(raw)
+        centered = CenteredVectors(list(centered_dict.keys()), vectors=centered_dict)
+
+    with _CACHE_LOCK:
+        if len(_CORPUS_CACHE) >= _MAX_CACHED_CORPORA:
+            _CORPUS_CACHE.clear()
+        _CORPUS_CACHE[cache_key] = (version, centered, mean)
+    return centered, mean
+
+
+def _center_corpus_python(vectors: Mapping[str, Any]) -> tuple[dict[str, list[float]], list[float]]:
     if not vectors:
         return {}, []
     try:
@@ -163,6 +526,33 @@ def center_corpus(vectors: Mapping[str, Any]) -> tuple[dict[str, list[float]], l
     return centered, mean
 
 
+def center_corpus(vectors: Mapping[str, Any]) -> tuple[dict[str, list[float]], list[float]]:
+    """Mean-center and L2-normalize a corpus; return ``(centered, mean)``."""
+    if not vectors:
+        return {}, []
+    if HAS_NUMPY:
+        ids: list[str] = []
+        rows: list[Any] = []
+        dim: int | None = None
+        for episode_id, vec in vectors.items():
+            try:
+                vlen = len(vec)
+            except TypeError:
+                return {}, []
+            if dim is None:
+                dim = vlen
+            elif vlen != dim:
+                return {}, []
+            ids.append(str(episode_id))
+            rows.append(vec)
+        if not dim:
+            return {}, []
+        mat = _np.asarray(rows, dtype=_np.float64)
+        centered_obj, mean = _center_matrix_numpy(ids, mat)
+        return centered_obj.as_dict(), mean
+    return _center_corpus_python(vectors)
+
+
 def center_query(query: Any, mean: Sequence[float]) -> list[float]:
     """Project one query vector into a mean-centered corpus space."""
     if not mean:
@@ -171,6 +561,14 @@ def center_query(query: Any, mean: Sequence[float]) -> list[float]:
         raise ValueError(
             f"query dimension {len(query)} does not match corpus mean {len(mean)}"
         )
+    if HAS_NUMPY:
+        q = _np.asarray(query, dtype=_np.float64)
+        m = _np.asarray(mean, dtype=_np.float64)
+        shifted = q - m
+        norm = float(_np.linalg.norm(shifted))
+        if norm == 0.0:
+            return [0.0] * int(shifted.size)
+        return (shifted / norm).tolist()
     return normalize(
         [float(value) - mean[index] for index, value in enumerate(query)]
     )
@@ -187,14 +585,51 @@ def top_neighbors(
     if k <= 0:
         return []
     base = vectors[query] if isinstance(query, str) else query
+    if isinstance(vectors, CenteredVectors):
+        return vectors.score_query(base, floor=min_score, k=k, exclude=exclude)
     excluded = {str(item) for item in exclude}
-    scored: list[tuple[str, float]] = []
+    if HAS_NUMPY and len(vectors) >= 8:
+        q = _np.asarray(base, dtype=_np.float64)
+        q_dim = q.shape[0] if q.ndim == 1 else -1
+        q_norm = float(_np.linalg.norm(q)) if q_dim > 0 else 0.0
+        ids: list[str] = []
+        rows: list[Sequence[float]] = []
+        for episode_id, vec in vectors.items():
+            key = str(episode_id)
+            if key in excluded:
+                continue
+            if len(vec) != q_dim:
+                raise ValueError(f"vector dimensions differ: {q_dim} != {len(vec)}")
+            ids.append(key)
+            rows.append(vec)
+        if not ids:
+            return []
+        if q_norm == 0.0:
+            scored = [(eid, 0.0) for eid in ids if 0.0 >= min_score]
+            scored.sort(key=lambda pair: (-pair[1], pair[0]))
+            return scored[:k]
+        mat = _np.asarray(rows, dtype=_np.float64)
+        norms = _np.linalg.norm(mat, axis=1)
+        dots = mat @ q
+        denom = norms * q_norm
+        with _np.errstate(divide="ignore", invalid="ignore"):
+            scores_arr = _np.where(denom == 0.0, 0.0, dots / denom)
+        _np.clip(scores_arr, -1.0, 1.0, out=scores_arr)
+        indices = _np.flatnonzero(scores_arr >= min_score)
+        if indices.size == 0:
+            return []
+        vals = scores_arr[indices].tolist()
+        scored = [(ids[idx], float(val)) for idx, val in zip(indices.tolist(), vals)]
+        scored.sort(key=lambda pair: (-pair[1], pair[0]))
+        return scored[:k]
+
+    scored_py: list[tuple[str, float]] = []
     for episode_id, vec in vectors.items():
         key = str(episode_id)
         if key in excluded:
             continue
         score = cosine(base, vec)
         if score >= min_score:
-            scored.append((key, score))
-    scored.sort(key=lambda pair: (-pair[1], pair[0]))
-    return scored[:k]
+            scored_py.append((key, score))
+    scored_py.sort(key=lambda pair: (-pair[1], pair[0]))
+    return scored_py[:k]
