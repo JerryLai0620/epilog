@@ -404,7 +404,7 @@ def _fts_tokens(text: str) -> list[str]:
     for word in _ASCII_WORD_RE.findall(low):
         if word in _FTS_STOP:
             continue
-        if len(word) >= 2 or word.isdigit():
+        if len(word) >= 2:
             tokens.append(word)
     for run in cjk_segments(low, keep_boundaries=True):
         if len(run) == 1:
@@ -1913,8 +1913,23 @@ class Store:
         ubiq_threshold = max(3, int(0.35 * total_docs)) if use_idf else 10**9
         rare_threshold = max(3, int(0.10 * total_docs)) if use_idf else 0
         ultra_rare_threshold = max(2, int(0.03 * total_docs)) if use_idf else 0
+        entity_ascii_cap = max(3, int(0.05 * total_docs)) if use_idf else 10**9
         query_has_ascii = any(cg.has_original_ascii for cg, _, _ in concept_fts_sets)
         multi_concept = len(concept_fts_sets) >= 3
+        spec_ascii_keys: set[str] = set()
+        unseen_entity_keys: set[str] = set()
+        for cg, c_toks, _ in concept_fts_sets:
+            if not cg.has_original_ascii:
+                continue
+            c_df = min(total_docs, sum(df_map.get(t, 0) for t in c_toks)) if use_idf else 0
+            if not use_idf or c_df <= entity_ascii_cap:
+                spec_ascii_keys.add(cg.key)
+            if use_idf and c_df == 0 and any(tok.isascii() and len(tok) >= 4 for tok in cg.original_terms):
+                unseen_entity_keys.add(cg.key)
+        require_entity_hit = (
+            len(spec_ascii_keys) >= 2
+            or (len(unseen_entity_keys) >= 1 and len(concept_fts_sets) >= 2)
+        )
 
         scored_items: list[tuple[float, str]] = []
         for item in items:
@@ -1943,6 +1958,8 @@ class Store:
             hit_concepts = 0
             hit_weight = 0.0
             has_orig_ascii = False
+            has_spec_ascii_hit = False
+            spec_ascii_hits = 0
             has_rare_hit = False
             has_ultra_rare_hit = False
             has_anchor_hit = bool(overlap & anchor_tokens)
@@ -1959,11 +1976,20 @@ class Store:
                     for tok in (cg.original_terms & doc_tokens)
                 ):
                     has_orig_ascii = True
+                    if cg.key in spec_ascii_keys:
+                        has_spec_ascii_hit = True
+                        spec_ascii_hits += 1
                 if use_idf:
                     if any(0 < df_map.get(tok, 0) <= rare_threshold for tok in c_ov):
                         has_rare_hit = True
                     if any(0 < df_map.get(tok, 0) <= ultra_rare_threshold for tok in c_ov):
                         has_ultra_rare_hit = True
+
+            if (
+                (require_entity_hit and not has_spec_ascii_hit and not has_orig_ascii)
+                or (len(unseen_entity_keys) >= 2 and spec_ascii_hits < 2)
+            ):
+                continue
 
             idf_cov = (hit_weight / total_c_weight) if (use_idf and total_c_weight > 0.0) else 0.0
             if multi_concept and hit_concepts == 1:

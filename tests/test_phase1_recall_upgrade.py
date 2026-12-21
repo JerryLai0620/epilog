@@ -500,3 +500,68 @@ def test_rebuild_search_indexes_excludes_superseded_while_preserving_audit_histo
         assert store.superseded_map([ep_old.id]).get(ep_old.id) == ep_new.id
     finally:
         store.close()
+
+
+def test_hard_negative_guards_q03_q08_q12_q14_q09(tmp_path: Path) -> None:
+    """Black-box Red Team regressions: Q03 situation-only, Q08 single-char ASCII, Q12/Q14 fillers, Q09 unseen entities."""
+    store = Store(tmp_path / "rt_neg.db")
+    try:
+        # Seed 30 background episodes so corpus IDF & adaptive semantic thresholds are active.
+        for i in range(30):
+            if i == 0:
+                _insert_approved(
+                    store,
+                    "ep_question_only",
+                    title="一般提問紀錄",
+                    body="今日問咗一個關於系統運作嘅問題。",
+                    situation_class="提問",
+                )
+            elif i == 1:
+                _insert_approved(
+                    store,
+                    "ep_nsx_r",
+                    title="NSX-R 同 E30 賽道試駕",
+                    body="NSX-R 操控好犀利，E30 經典跑車。",
+                    anchors=("NSX-R", "E30"),
+                )
+            elif i == 2:
+                _insert_approved(
+                    store,
+                    "ep_server_deploy",
+                    title="伺服器部署筆記",
+                    body="伺服器用 Docker 部署應用，最近一次 crash 咗要重啟。",
+                    anchors=("Docker",),
+                )
+            else:
+                _insert_approved(
+                    store,
+                    f"ep_bg_{i:02d}",
+                    title=f"日常紀錄 {i}",
+                    body=f"普通生活對話紀錄第 {i} 則。",
+                    situation_class="對話",
+                )
+
+        # Q03: zero concept overlap must NOT pass on situation_class='提問' alone
+        assert hybrid_recall(
+            store, "法式馬卡龍點樣整蛋白霜，係咩嚟㗎？", chat="dm-owner", auto_embed=False, now=_NOW
+        ) == []
+
+        # Q08: single-letter ASCII 'r' from 'Command R+' must NOT match 'NSX-R'
+        assert hybrid_recall(
+            store, "Cohere Command R+ 同 Jamba 跑分邊個勁啲？", chat="dm-owner", auto_embed=False, now=_NOW
+        ) == []
+
+        # Q12 & Q14: trivial fillers short-circuit to [] before touching semantic lane
+        assert hybrid_recall(store, "咩啊", chat="dm-owner", auto_embed=True, now=_NOW) == []
+        assert hybrid_recall(store, "嗯嗯", chat="dm-owner", auto_embed=True, now=_NOW) == []
+
+        # Q09: unseen high-specificity ASCII entities (Terraform/Nomad/Consul) block background-only hits
+        assert hybrid_recall(
+            store,
+            "我部伺服器用 Terraform 部署 Nomad 同 Consul cluster 又 crash 咗",
+            chat="dm-owner",
+            auto_embed=False,
+            now=_NOW,
+        ) == []
+    finally:
+        store.close()

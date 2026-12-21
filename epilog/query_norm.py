@@ -14,6 +14,11 @@ CJK_PARTICLES: frozenset[str] = frozenset(
     "嘅咗喺佢哋冇嗰啲唔啦喇囉喎呀啊吧嘛嗎呢咩乜俾畀"
 )
 
+# Closed conversational backchannels/fillers that carry no retrievable topic alone.
+CJK_FILLERS: frozenset[str] = frozenset(
+    "嗯哦喔噢呃唉哎呵哈嘿嗨係好呀啊啦喇囉喎吧嘛嗎呢咩乜"
+)
+
 # Closed two-character grammatical prepositions and temporal deictics used
 # as phrase boundaries so adjacent nouns do not fuse into fake boundary bigrams
 # (e.g. preventing "關於自己" from emitting the spurious rare bigram "於自").
@@ -26,11 +31,13 @@ CJK_GRAMMAR_BOUNDARIES: tuple[str, ...] = (
     "上次",
     "嗰陣",
     "嗰時",
+    "上個月",
+    "上星期",
 )
 
 CJK_PREPOSITION_STOP: frozenset[str] = frozenset({"關於", "有關", "對於"})
 CJK_FRAMING_STOP: frozenset[str] = frozenset(
-    {"之前", "之後", "上次", "嗰陣", "嗰時", "記得", "記住"}
+    {"之前", "之後", "上次", "嗰陣", "嗰時", "上個月", "上星期", "記得", "記住"}
 )
 
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
@@ -83,6 +90,24 @@ def normalize_query(text: str) -> NormalizedQuery:
     return NormalizedQuery(raw=raw, core=candidate, has_deframed_core=True)
 
 
+def is_trivial_query(text: str) -> bool:
+    """Return True when a query is empty or only closed fillers/particles without content."""
+    norm = normalize_query(text)
+    core = norm.core.lower()
+    if not core:
+        return True
+    if re.search(r"[a-z0-9_]{2,}", core):
+        return False
+    # Strip closed particles, fillers, and non-CJK punctuation.
+    cjk_chars = [
+        ch
+        for run in _CJK_RUN_RE.findall(core)
+        for ch in run
+        if ch not in CJK_PARTICLES and ch not in CJK_FILLERS
+    ]
+    return len(cjk_chars) < 2
+
+
 def cjk_segments(text: str, *, keep_boundaries: bool = True) -> list[str]:
     """Split CJK runs along closed grammatical particles and prepositions."""
     segments: list[str] = []
@@ -94,7 +119,11 @@ def cjk_segments(text: str, *, keep_boundaries: bool = True) -> list[str]:
                 if not piece:
                     continue
                 if piece in CJK_GRAMMAR_BOUNDARIES:
-                    if keep_boundaries and piece not in CJK_PREPOSITION_STOP:
+                    if (
+                        keep_boundaries
+                        and piece not in CJK_PREPOSITION_STOP
+                        and not (piece in CJK_FRAMING_STOP and len(piece) >= 3)
+                    ):
                         segments.append(piece)
                     continue
                 # Strip leading clitic pronoun ("我"/"你") on >=3-char runs

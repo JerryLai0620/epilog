@@ -10,7 +10,7 @@ from functools import lru_cache
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..episode import parse_anchors
-from ..query_norm import CJK_FRAMING_STOP, cjk_segments, normalize_query
+from ..query_norm import CJK_FRAMING_STOP, cjk_segments, is_trivial_query, normalize_query
 from ..scoring import (
     DECAY_FLOOR,
     DECAY_HALF_LIFE_DAYS,
@@ -96,7 +96,7 @@ def situation_from_tags(tags: str) -> str:
 
 def topics(text: str) -> set[str]:
     low = _normalise(text)
-    words = set(re.findall(r"[a-z0-9_]+", low))
+    words = set(re.findall(r"[a-z0-9_]{2,}", low))
     for run in cjk_segments(low, keep_boundaries=True):
         if len(run) <= 2:
             words.add(run)
@@ -143,14 +143,15 @@ def _readable(row: dict) -> bool:
 def _prepare_concept_weights(
     concepts: Sequence[ConceptGroup],
     idf_stats: tuple[int, Mapping[str, int]] | None,
-) -> tuple[bool, float, list[tuple[ConceptGroup, float, bool, bool]]]:
+) -> tuple[bool, float, list[tuple[ConceptGroup, float, bool, bool, bool, bool]]]:
     if not concepts:
         return False, 0.0, []
     if idf_stats is not None and idf_stats[0] >= 20 and idf_stats[1]:
         n_docs, df_map = idf_stats
         rare_cap = max(3, int(0.10 * n_docs))
         ultra_rare_cap = max(2, int(0.03 * n_docs))
-        specs: list[tuple[ConceptGroup, float, bool, bool]] = []
+        entity_ascii_cap = max(3, int(0.05 * n_docs))
+        specs: list[tuple[ConceptGroup, float, bool, bool, bool, bool]] = []
         total_w = 0.0
         for cg in concepts:
             c_df = min(n_docs, sum(int(df_map.get(t, 0)) for t in cg.terms))
@@ -159,20 +160,24 @@ def _prepare_concept_weights(
             is_ultra_rare = (0 < c_df <= ultra_rare_cap) or (
                 c_df == 0 and cg.has_original_ascii
             )
-            specs.append((cg, w, is_rare, is_ultra_rare))
+            is_specific_ascii = cg.has_original_ascii and (c_df <= entity_ascii_cap)
+            is_unseen_entity = cg.has_original_ascii and c_df == 0 and any(
+                tok.isascii() and len(tok) >= 4 for tok in cg.original_terms
+            )
+            specs.append((cg, w, is_rare, is_ultra_rare, is_specific_ascii, is_unseen_entity))
             total_w += w
         return True, total_w, specs
     return (
         False,
         float(len(concepts)),
-        [(cg, 1.0, cg.has_original_ascii, cg.has_original_ascii) for cg in concepts],
+        [(cg, 1.0, cg.has_original_ascii, cg.has_original_ascii, cg.has_original_ascii, False) for cg in concepts],
     )
 
 
 def _score_row(
     row: dict,
     want_situation: str,
-    concept_specs: Sequence[tuple[ConceptGroup, float, bool, bool]],
+    concept_specs: Sequence[tuple[ConceptGroup, float, bool, bool, bool, bool]],
     use_idf: bool,
     total_concept_weight: float,
     idf_stats: tuple[int, Mapping[str, int]] | None,
@@ -191,14 +196,6 @@ def _score_row(
     have_situation = have_raw or situation_from_tags(tags)
     score = 0.0
     matched: list[str] = []
-    situation_hit = False
-    if want_situation != "unknown" and have_situation == want_situation:
-        score += 0.60
-        situation_hit = True
-        matched.append(want_situation)
-    elif want_situation != "unknown" and have_situation and have_situation not in SITUATION_NAMES:
-        score += 0.15
-        matched.append(have_situation)
 
     ep_toks = _episode_topics(title, body, tags, anchors_joined)
     anc_toks = _anchor_topics(anchors_joined) if anchors_joined else frozenset()
@@ -210,6 +207,8 @@ def _score_row(
     has_orig_ascii_hit = False
     has_rare_hit = False
     has_ultra_rare_hit = False
+    has_specific_ascii_hit = False
+    spec_ascii_hits = 0
     anchor_ubiq_cap = (
         max(3, int(0.35 * idf_stats[0]))
         if (use_idf and idf_stats is not None)
@@ -217,7 +216,7 @@ def _score_row(
     )
     df_lookup = idf_stats[1] if (use_idf and idf_stats is not None) else {}
 
-    for cg, weight, is_rare, is_ultra_rare in concept_specs:
+    for cg, weight, is_rare, is_ultra_rare, is_spec_ascii, _unseen in concept_specs:
         ov = cg.terms & ep_toks
         if not ov:
             continue
@@ -236,13 +235,40 @@ def _score_row(
                 for tok in orig_ov
             ):
                 has_orig_ascii_hit = True
+                if is_spec_ascii:
+                    has_specific_ascii_hit = True
+                    spec_ascii_hits += 1
         if is_rare:
             has_rare_hit = True
         if is_ultra_rare:
             has_ultra_rare_hit = True
 
+    if hit_concepts == 0:
+        return None
+
+    # Hard-negative entity gate: if query has >=2 high-specificity ASCII entities
+    # (or an unseen >=4-char ASCII entity alongside other concepts) and NONE matched,
+    # or >=2 completely unseen ASCII entities with <2 specific ASCII hits, reject.
+    spec_ascii_count = sum(1 for _, _, _, _, is_spec, _ in concept_specs if is_spec)
+    unseen_entity_count = sum(1 for _, _, _, _, _, is_unseen in concept_specs if is_unseen)
+    if (
+        (spec_ascii_count >= 2 or (unseen_entity_count >= 1 and len(concept_specs) >= 2))
+        and not has_specific_ascii_hit
+        and not has_orig_ascii_hit
+    ) or (unseen_entity_count >= 2 and spec_ascii_hits < 2):
+        return None
+
+    situation_hit = False
+    if want_situation != "unknown" and have_situation == want_situation:
+        score += 0.60
+        situation_hit = True
+        matched.append(want_situation)
+    elif want_situation != "unknown" and have_situation and have_situation not in SITUATION_NAMES:
+        score += 0.15
+        matched.append(have_situation)
+
     idf_cov = (hit_weight / total_concept_weight) if (use_idf and total_concept_weight > 0.0) else 0.0
-    query_has_ascii = any(cg.has_original_ascii for cg, _, _, _ in concept_specs)
+    query_has_ascii = any(cg.has_original_ascii for cg, _, _, _, _, _ in concept_specs)
     multi_concept = len(concept_specs) >= 3
 
     if multi_concept and hit_concepts == 1:
@@ -254,13 +280,12 @@ def _score_row(
     else:
         distinctive = has_anchor_hit or has_orig_ascii_hit or has_rare_hit
 
-    if hit_concepts > 0:
-        if use_idf and total_concept_weight > 0.0:
-            score += min(0.45, 0.12 * eff_units + 0.15 * idf_cov)
-        else:
-            score += min(0.40, 0.10 * hit_concepts)
-        if distinctive:
-            score += 0.10
+    if use_idf and total_concept_weight > 0.0:
+        score += min(0.45, 0.12 * eff_units + 0.15 * idf_cov)
+    else:
+        score += min(0.40, 0.10 * hit_concepts)
+    if distinctive:
+        score += 0.10
 
     multi_hit_ok = hit_concepts >= 2 and not (
         use_idf
@@ -585,11 +610,22 @@ def _fuse_and_rank(
         if episode_id in link_map:
             lane_scores["link"] = link_map[episode_id]
 
+        if raw_rrf <= 0.0:
+            continue
+        base_norm = normalize_rrf_score(raw_rrf, max_rrf)
+        # Preserve unnormalized confidence on weak single-lane semantic/link hits so
+        # normalizing by a 1-lane max_rrf cannot inflate a 0.23 cosine hit to ~1.0.
+        if len(lane_scores) == 1:
+            if "semantic" in lane_scores:
+                base_norm = min(base_norm, max(0.0, float(lane_scores["semantic"])))
+            elif "link" in lane_scores:
+                base_norm = min(base_norm, max(0.0, float(lane_scores["link"]) * 0.5))
+
         breakdown = score_candidate(
             row_meta,
             mode="hybrid_rrf",
             base_raw=raw_rrf,
-            base_norm=normalize_rrf_score(raw_rrf, max_rrf),
+            base_norm=base_norm,
             query_domain=query_domain,
             lanes=lane_scores,
             now=now,
@@ -606,6 +642,8 @@ def _fuse_and_rank(
             * breakdown["decay_multiplier"]
             * breakdown["domain_multiplier"]
         )
+        if round(adj_rrf, 6) <= 0.0:
+            continue
         if hit is not None:
             evidence, kind, tags = hit
             matched = tuple(evidence.matched) + tuple(
@@ -682,6 +720,13 @@ def recall(
     cutoff: float | None = None,
 ) -> list[Evidence]:
     """Return relevant Episodes ranked by the unified scoring pipeline."""
+    if (
+        is_trivial_query(text)
+        and query_vec is None
+        and not fts_hits
+        and not link_scores
+    ):
+        return []
     cfg = scoring or ScoringConfig(
         decay_half_life_days=decay_half_life_days,
         decay_floor=decay_floor,

@@ -7,7 +7,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .. import links as link_layer
 from .. import query_embed
-from ..query_norm import normalize_query
+from ..query_norm import is_trivial_query, normalize_query
 from ..scoring import ScoringConfig, detect_domain
 from ..vectors import (
     EMBED_DIM,
@@ -30,6 +30,7 @@ from .recall import (
     _fts_hits,
     _fuse_and_rank,
     _link_hits,
+    _query_concepts,
     _rank_key,
     _semantic_hits,
     lexical_hits,
@@ -290,6 +291,14 @@ def hybrid_recall(
 ) -> list[Evidence]:
     """Parallel FTS5 + Multi-View Vector recall, 1-hop link expansion, and bounded decay."""
     text = str(query or "")
+    if (
+        is_trivial_query(text)
+        and query_vec is None
+        and query_vecs is None
+        and fts_hits is None
+        and link_scores is None
+    ):
+        return []
     fts_lane = (
         list(fts_hits)
         if fts_hits is not None
@@ -344,7 +353,7 @@ def hybrid_recall(
                     ADAPTIVE_MIN_FLOOR, sem_mu + ADAPTIVE_Z_THRESHOLD * sem_sd
                 )
                 solo_floor = max(float(semantic_floor), sem_mu + 2.2 * sem_sd)
-                pure_semantic_floor = max(0.22, sem_mu + 2.4 * sem_sd)
+                pure_semantic_floor = max(0.28, sem_mu + 3.2 * sem_sd)
                 prefetched = [
                     (eid, sc) for eid, sc in prefetched if sc >= corroborated_floor
                 ]
@@ -406,6 +415,24 @@ def hybrid_recall(
         )
     fts = _fts_hits(pool, fts_lane, k=fts_k)
 
+    def _has_unseen_entity(idf: tuple[int, Mapping[str, int]] | None) -> bool:
+        if idf is None or idf[0] < 20 or not idf[1]:
+            return False
+        n_docs, df_map = idf
+        entity_cap = max(3, int(0.05 * n_docs))
+        concepts = _query_concepts(text)
+        unseen = 0
+        spec = 0
+        for cg in concepts:
+            if not cg.has_original_ascii:
+                continue
+            c_df = min(n_docs, sum(int(df_map.get(t, 0)) for t in cg.terms))
+            if c_df <= entity_cap:
+                spec += 1
+            if c_df == 0 and any(tok.isascii() and len(tok) >= 4 for tok in cg.original_terms):
+                unseen += 1
+        return unseen >= 1 or spec >= 2
+
     def _compute_semantic(cur_pool: list[dict], cur_by_id: dict[str, dict], cur_lex: list, cur_fts: list) -> list[tuple[str, float]]:
         if semantic_k <= 0 or not has_semantic_query or not vectors:
             return []
@@ -423,13 +450,18 @@ def hybrid_recall(
             if not use_adaptive:
                 return in_pool[:semantic_k]
             corroborated = {h[0].episode_id for h in cur_lex} | {eid for eid, _ in cur_fts}
+            eff_pure_floor = pure_semantic_floor
+            if not corroborated and _has_unseen_entity(idf_stats):
+                # Hard-negative protection: when query names unseen ASCII entities with 0 lexical/FTS
+                # hits anywhere in the corpus, require stronger semantic evidence.
+                eff_pure_floor = max(pure_semantic_floor, 0.32)
             return _filter_adaptive_semantic(
                 in_pool,
                 corroborated_ids=corroborated,
                 has_any_lexical_or_fts=bool(corroborated),
                 corroborated_floor=corroborated_floor,
                 solo_floor=solo_floor,
-                pure_semantic_floor=pure_semantic_floor,
+                pure_semantic_floor=eff_pure_floor,
                 k=semantic_k,
             )
         return _semantic_from_prefetched(
@@ -460,8 +492,20 @@ def hybrid_recall(
             cfg=cfg,
             cutoff=cutoff,
         )
-        seeds = [e.episode_id for e in first_pass[:LINK_SEEDS]]
-        link_scores = linked_neighbours(store, seeds)
+        def _is_confident_seed(ev: Evidence) -> bool:
+            lanes = (ev.score_breakdown or {}).get("lanes") or {}
+            if len(lanes) >= 2:
+                return True
+            if float(lanes.get("semantic") or 0.0) >= 0.35:
+                return True
+            if float(lanes.get("lexical") or 0.0) >= 0.45:
+                return True
+            if float(lanes.get("fts") or 0.0) >= 2.5:
+                return True
+            return False
+
+        seeds = [e.episode_id for e in first_pass[:LINK_SEEDS] if _is_confident_seed(e)]
+        link_scores = linked_neighbours(store, seeds) if seeds else {}
         if not link_scores:
             return first_pass[:limit]
 
