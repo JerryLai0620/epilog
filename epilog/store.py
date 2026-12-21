@@ -336,7 +336,9 @@ CREATE TABLE IF NOT EXISTS rolling_memories (
 );
 CREATE INDEX IF NOT EXISTS idx_rolling_memories_chat ON rolling_memories(chat, updated_at);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session_ts ON chat_messages(session, ts);
+"""
 
+SESSION_BUFFER_SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id TEXT NOT NULL,
@@ -364,6 +366,8 @@ CREATE TABLE IF NOT EXISTS session_merge_windows (
     updated_at TEXT NOT NULL
 );
 """
+
+SCHEMA = SCHEMA + SESSION_BUFFER_SCHEMA
 
 NOT_RETRACTED = "id NOT IN (SELECT episode_id FROM episode_retractions)"
 

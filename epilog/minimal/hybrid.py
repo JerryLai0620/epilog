@@ -377,32 +377,6 @@ def hybrid_recall(
     idf_fn = getattr(store, "corpus_idf_stats", None)
     idf_stats = idf_fn() if callable(idf_fn) else None
 
-    if not fts_lane and not has_semantic_query:
-        cfg_lex = scoring or ScoringConfig(
-            decay_half_life_days=decay_half_life_days,
-            decay_floor=decay_floor,
-            rrf_k=rrf_k,
-        )
-        by_id_lex = {str(row.get("id") or ""): row for row in pool}
-        want_sit_lex = situation_of(text)
-        q_dom_lex = detect_domain(text, situation_class=want_sit_lex)
-        lex_only = lexical_hits(pool, text, idf_stats=idf_stats)
-        links_only = _link_hits(pool, link_scores or {}, k=LINK_TOP_K)
-        return _fuse_and_rank(
-            pool,
-            by_id_lex,
-            want_situation=want_sit_lex,
-            query_domain=q_dom_lex,
-            lexical=lex_only,
-            fts=[],
-            semantic=[],
-            links=links_only,
-            limit=limit,
-            now=now,
-            cfg=cfg_lex,
-            cutoff=cutoff,
-        )
-
     cfg = scoring or ScoringConfig(
         decay_half_life_days=decay_half_life_days,
         decay_floor=decay_floor,
@@ -414,6 +388,22 @@ def hybrid_recall(
 
     # Single-pass lane computation (reused across seed selection and final ranking).
     lexical = lexical_hits(pool, text, idf_stats=idf_stats)
+    if not fts_lane and not has_semantic_query:
+        links_only = _link_hits(pool, link_scores or {}, k=LINK_TOP_K)
+        return _fuse_and_rank(
+            pool,
+            by_id,
+            want_situation=want_situation,
+            query_domain=query_domain,
+            lexical=lexical,
+            fts=[],
+            semantic=[],
+            links=links_only,
+            limit=limit,
+            now=now,
+            cfg=cfg,
+            cutoff=cutoff,
+        )
     fts = _fts_hits(pool, fts_lane, k=fts_k)
 
     def _compute_semantic(cur_pool: list[dict], cur_by_id: dict[str, dict], cur_lex: list, cur_fts: list) -> list[tuple[str, float]]:

@@ -19,7 +19,7 @@ from .episode import Episode
 from .minimal.hybrid import SMALL_CORPUS_MIN_VECTORS, prepare_vectors
 from .scoring import _parse_ts_seconds
 from .stance import Stance
-from .store import Store
+from .store import SESSION_BUFFER_SCHEMA, Store
 from .vectors import (
     EMBED_MODEL,
     center_query,
@@ -53,35 +53,6 @@ _TURN_MEAN_KV_PREFIX = "session_buffer:turn_mean:"
 
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
 _LATIN_RUN_RE = re.compile(r"[A-Za-z0-9_]+")
-
-SESSION_BUFFER_SCHEMA = """
-CREATE TABLE IF NOT EXISTS pending_turns (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id TEXT NOT NULL,
-    turn_id TEXT NOT NULL DEFAULT '',
-    ts TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'user',
-    speaker TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL,
-    token_count INTEGER NOT NULL DEFAULT 0,
-    vector BLOB,
-    low_sim_streak INTEGER NOT NULL DEFAULT 0,
-    metadata TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_pending_turns_chat_seq
-    ON pending_turns(chat_id, id ASC);
-
-CREATE TABLE IF NOT EXISTS session_merge_windows (
-    chat_id TEXT PRIMARY KEY,
-    episode_id TEXT NOT NULL,
-    flushed_at TEXT NOT NULL,
-    summary_text TEXT NOT NULL DEFAULT '',
-    vector BLOB,
-    turns_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
-);
-"""
 
 
 def estimate_tokens(text: str) -> int:
@@ -208,27 +179,10 @@ SummarizerFn = Callable[[Sequence[BufferedTurn]], EpisodeDraft]
 EmbedTextsFn = Callable[[Sequence[str]], Sequence[Sequence[float]] | None]
 
 
-def _default_embed_passages(texts: Sequence[str], model_name: str) -> list[list[float]] | None:
+def _default_embed_passages(texts: Sequence[str], model_name: str, *, prefix: str = "passage: ") -> list[list[float]] | None:
     from . import local_embed
 
-    return local_embed.embed_texts(texts, model_name=model_name)
-
-
-def _default_embed_symmetric(texts: Sequence[str], model_name: str) -> list[list[float]] | None:
-    """Symmetric ``query: `` embedding for turn-to-turn STS in e5-family models."""
-    if not texts:
-        return []
-    from . import local_embed
-
-    engine = local_embed.load_model(model_name)
-    if engine is None:
-        return None
-    prefixed = ["query: " + str(t) for t in texts]
-    try:
-        vectors = list(engine.embed(prefixed, batch_size=max(1, min(16, len(prefixed)))))
-    except TypeError:
-        vectors = list(engine.embed(prefixed))
-    return [[float(v) for v in vec] for vec in vectors]
+    return local_embed.embed_texts(texts, model_name=model_name, prefix=prefix)
 
 
 def _project_vec(
@@ -312,9 +266,8 @@ class SessionBuffer:
         if not self.auto_embed:
             return None
         try:
-            if symmetric:
-                return _default_embed_symmetric(texts, self.config.embed_model)
-            return _default_embed_passages(texts, self.config.embed_model)
+            prefix = "query: " if symmetric else "passage: "
+            return _default_embed_passages(texts, self.config.embed_model, prefix=prefix)
         except Exception:  # noqa: BLE001
             return None
 

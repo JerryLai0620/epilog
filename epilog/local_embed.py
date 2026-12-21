@@ -44,13 +44,14 @@ def embed_texts(
     model: Any = None,
     model_name: str = EMBED_MODEL,
     batch_size: int = 16,
+    prefix: str = "passage: ",
 ) -> list[list[float]] | None:
     if not texts:
         return []
     engine = model if model is not None else load_model(model_name)
     if engine is None:
         return None
-    documents = ["passage: " + str(text) for text in texts]
+    documents = [prefix + str(text) for text in texts]
     try:
         vectors = list(engine.embed(documents, batch_size=max(1, batch_size)))
     except TypeError:
