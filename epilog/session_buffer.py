@@ -36,15 +36,20 @@ from .vectors import (
 
 VALID_DECAY_TIERS: frozenset[str] = frozenset({"protected", "durable", "ephemeral"})
 
-# Empirically calibrated on multilingual-e5-small using corpus-mean centering:
-# - Raw uncentered cosine clusters tightly in [0.82, 0.94] even across unrelated topics.
-# - Symmetric query-prefixed mean-centered turn-to-window cosine:
-#   same-topic median ~ +0.55 (p25 ~ +0.47), diff-topic median ~ +0.39 (p25 ~ +0.33)
-#   -> calibrated 2-turn shift gate = 0.40 (~4.2% false-split rate).
+# Empirically calibrated on multilingual-e5-small using in-distribution turn-mean centering
+# (unified ``passage: `` prefix):
+# - Raw uncentered cosine clusters tightly in [0.89, 0.96] even across unrelated topics.
+# - Centering short conversational turns with long-summary episode_embeddings mean leaves
+#   a strong stylistic residual (~0.50-0.62 even across unrelated topics).
+# - Using an online persisted in-distribution turn mean (falling back to episode corpus_mean
+#   when < 30 turns have been observed):
+#   same-topic median ~ +0.16..+0.30, unrelated 2-turn topic shift pair_max <= +0.04..+0.15
+#   -> calibrated 2-turn shift gate = 0.15.
 # - Mean-centered summary-to-summary cosine: different-event p90 ~ +0.415,
 #   same-event continuation median ~ +0.48 -> calibrated hot-merge gate = 0.45.
-DEFAULT_SHIFT_THRESHOLD = 0.40
+DEFAULT_SHIFT_THRESHOLD = 0.15
 DEFAULT_MERGE_THRESHOLD = 0.45
+_TURN_MEAN_KV_PREFIX = "session_buffer:turn_mean:"
 
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
 _LATIN_RUN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -250,12 +255,19 @@ def _window_centered_similarity(
     valid_win = [v for v in window_vecs if len(v) == dim]
     if not valid_win:
         return None
-    count = float(len(valid_win))
-    raw_mean_win = [0.0] * dim
-    for v in valid_win:
+    proj_win = [
+        _project_vec(v, corpus_mean, use_centering=use_centering)
+        for v in valid_win
+    ]
+    proj_win = [v for v in proj_win if any(v)]
+    if not proj_win:
+        return None
+    count = float(len(proj_win))
+    win_avg = [0.0] * dim
+    for v in proj_win:
         for idx, val in enumerate(v):
-            raw_mean_win[idx] += float(val) / count
-    win_unit = _project_vec(raw_mean_win, corpus_mean, use_centering=use_centering)
+            win_avg[idx] += float(val) / count
+    win_unit = normalize(win_avg)
     cand_unit = _project_vec(candidate_vec, corpus_mean, use_centering=use_centering)
     if not any(win_unit) or not any(cand_unit):
         return None
@@ -322,6 +334,53 @@ class SessionBuffer:
         if len(vectors) < SMALL_CORPUS_MIN_VECTORS:
             return []
         return list(mean) if mean else []
+
+    def _turn_mean_kv_key(self) -> str:
+        return f"{_TURN_MEAN_KV_PREFIX}{self.config.embed_model}"
+
+    def _load_turn_mean_state(self) -> tuple[int, list[float]]:
+        try:
+            raw = self.store.kv_get(self._turn_mean_kv_key())
+        except Exception:  # noqa: BLE001
+            return 0, []
+        if not raw:
+            return 0, []
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(data, Mapping):
+                return 0, []
+            count = int(data.get("count") or 0)
+            mean = [float(x) for x in (data.get("mean") or ())]
+            if count > 0 and mean:
+                return count, mean
+        except (TypeError, ValueError):
+            pass
+        return 0, []
+
+    def _update_turn_mean(self, vec: Sequence[float]) -> None:
+        if not vec:
+            return
+        vals = [float(x) for x in vec]
+        key = self._turn_mean_kv_key()
+        with self.store.write_lock():
+            count, mean = self._load_turn_mean_state()
+            if count > 0 and len(mean) == len(vals):
+                new_count = count + 1
+                inv = 1.0 / float(new_count)
+                new_mean = [m + (x - m) * inv for m, x in zip(mean, vals)]
+            else:
+                new_count = 1
+                new_mean = vals
+            self.store.kv_set(key, {"count": new_count, "mean": new_mean})
+
+    def _turn_mean(self) -> list[float]:
+        """Return in-distribution turn mean when >= 30 turns observed, else corpus mean."""
+        if not self.config.use_mean_centering:
+            return []
+        count, mean = self._load_turn_mean_state()
+        if count >= SMALL_CORPUS_MIN_VECTORS and mean:
+            return mean
+        return self._corpus_mean()
 
     @staticmethod
     def _row_to_turn(row: Any) -> BufferedTurn:
@@ -472,11 +531,11 @@ class SessionBuffer:
                     flushed.append(res)
                 buffered = self.pending_turns(clean_chat)
 
-        # Resolve symmetric turn embedding lazily (used by semantic shift check & persisted for window)
+        # Resolve turn embedding using unified passage prefix (aligned with corpus & summaries).
         turn_vec: tuple[float, ...] = (
             tuple(float(x) for x in vector)
             if vector is not None
-            else self._embed_one(text, symmetric=True)
+            else self._embed_one(text, symmetric=False)
         )
 
         # 2. Capacity Cap check (> max_turns or > max_tokens)
@@ -507,11 +566,11 @@ class SessionBuffer:
                 on_topic = [t for t in anchor_turns if t.low_sim_streak == 0 and t.vector]
                 window_pool = on_topic if on_topic else [t for t in anchor_turns if t.vector]
                 win_vecs = [t.vector for t in window_pool[-cfg.window_turns :]]
-                corpus_mean = self._corpus_mean()
+                turn_mean = self._turn_mean()
                 sim = _window_centered_similarity(
                     turn_vec,
                     win_vecs,
-                    corpus_mean,
+                    turn_mean,
                     use_centering=cfg.use_mean_centering,
                 )
                 if sim is not None:
@@ -553,6 +612,8 @@ class SessionBuffer:
             low_sim_streak=streak,
             metadata=metadata,
         )
+        if turn_vec:
+            self._update_turn_mean(turn_vec)
 
         # Single oversized turn (> max_tokens) on an empty buffer flushes immediately.
         if not buffered and inserted.token_count > cfg.max_tokens:
@@ -660,7 +721,9 @@ class SessionBuffer:
             "turns": prev_turns,
         }
 
-    def _index_episode_vectors(self, ep: Episode) -> None:
+    def _compute_episode_vectors(
+        self, ep: Episode
+    ) -> tuple[dict[str, str], dict[str, int], list[list[float]]] | None:
         view_map = episode_view_texts(ep)
         unique_texts: list[str] = []
         t2i: dict[str, int] = {}
@@ -669,10 +732,20 @@ class SessionBuffer:
                 t2i[vtext] = len(unique_texts)
                 unique_texts.append(vtext)
         if not unique_texts:
-            return
+            return None
         vecs = self._embed_many(unique_texts)
         if not vecs or len(vecs) != len(unique_texts):
+            return None
+        return view_map, t2i, vecs
+
+    def _save_episode_vectors(
+        self,
+        ep: Episode,
+        computed: tuple[dict[str, str], dict[str, int], list[list[float]]] | None,
+    ) -> None:
+        if computed is None:
             return
+        view_map, t2i, vecs = computed
         full_text = view_map["full"]
         if full_text in t2i:
             save_embedding(
@@ -821,8 +894,6 @@ class SessionBuffer:
                 )
                 delete_embedding(self.store.conn, merged_from)
 
-            self._index_episode_vectors(ep)
-
             if seq_ids_to_delete:
                 marks = ",".join("?" for _ in seq_ids_to_delete)
                 self.store.conn.execute(
@@ -856,6 +927,12 @@ class SessionBuffer:
                     self.store.now_iso(),
                 ),
             )
+
+        # Run ONNX / host embedding OUTSIDE store.write_lock(), then persist blobs under lock.
+        computed_vecs = self._compute_episode_vectors(ep)
+        if computed_vecs is not None:
+            with self.store.write_lock():
+                self._save_episode_vectors(ep, computed_vecs)
 
         return FlushResult(
             chat_id=chat_id,

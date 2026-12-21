@@ -398,3 +398,105 @@ def test_rebuild_search_indexes_and_cli_reindex(tmp_path: Path, monkeypatch: pyt
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
     assert payload["active_episodes"] == 1
+
+
+def test_small_corpus_fts_does_not_forge_ascii_distinctive_via_synonym(tmp_path: Path) -> None:
+    """M2 regression: <20 docs FTS must not treat synthetic English synonym aliases as original ASCII."""
+    store = Store(tmp_path / "small_syn.db")
+    try:
+        _insert_approved(
+            store,
+            "ep_en_like",
+            title="English apple note",
+            body="I like apples very much.",
+            tags=("en",),
+        )
+        # Pure CJK query "我鍾意" expands to synthetic "like", which must NOT pass as distinctive.
+        assert store.fts_recall("我鍾意", limit=5) == []
+        # Explicit ASCII query "like" still matches cleanly.
+        hits = store.fts_recall("like", limit=5)
+        assert [eid for eid, _ in hits] == ["ep_en_like"]
+    finally:
+        store.close()
+
+
+def test_multi_concept_negative_query_blocks_single_incidental_bigram_fp(tmp_path: Path) -> None:
+    """M1 regression: single incidental CJK bigram must not bypass multi-concept gate on negative queries."""
+    store = Store(tmp_path / "m1_fp.db")
+    try:
+        # 30 background episodes so corpus IDF is active; 2 mention generic "經歷"
+        for i in range(30):
+            extra = "呢次澳門旅行嘅經歷好難忘。" if i in (0, 1) else f"日常紀錄第 {i} 則。"
+            _insert_approved(
+                store,
+                f"ep_bg_{i:02d}",
+                title=f"日常紀錄 {i}",
+                body=extra,
+                situation_class="對話",
+            )
+        # Negative query about Iceland with unhit ASCII "Iceland" + incidental "經歷": must return 0 hits.
+        neg_hits = hybrid_recall(
+            store,
+            "你記唔記得我上次去冰島 Iceland 自駕遊睇極光嘅經歷呀？",
+            chat="dm-owner",
+            limit=5,
+            auto_embed=False,
+            now=_NOW,
+        )
+        assert neg_hits == []
+
+        # Short 1-2 concept query ("經歷" / "澳門旅行") still recalls cleanly without over-tightening.
+        short_hits = hybrid_recall(
+            store,
+            "澳門旅行",
+            chat="dm-owner",
+            limit=5,
+            auto_embed=False,
+            now=_NOW,
+        )
+        assert [h.episode_id for h in short_hits] == ["ep_bg_00", "ep_bg_01"]
+    finally:
+        store.close()
+
+
+def test_rebuild_search_indexes_excludes_superseded_while_preserving_audit_history(
+    tmp_path: Path,
+) -> None:
+    """M3 regression: superseded episodes are excluded from FTS & embeddings, but audit history stays intact."""
+    from epilog.stance import Stance
+
+    store = Store(tmp_path / "m3_sup.db")
+    try:
+        stance = Stance(store)
+        ep_old = stance.remember(
+            title="Legacy port config",
+            body="Service listens on port 8080.",
+            kind="decision",
+            validate=False,
+        )
+        ep_new = stance.remember(
+            title="Current port config",
+            body="Service listens on port 9090.",
+            kind="decision",
+            supersedes=ep_old.id,
+            validate=False,
+        )
+        store.insert_episode_review("r_old", ep_old.id, "approved")
+        store.insert_episode_review("r_new", ep_new.id, "approved")
+        vectors.save_embedding(store.conn, ep_old.id, [1.0, 0.0, 0.0, 0.0], text_hash="old")
+        vectors.save_view_embedding(store.conn, ep_old.id, "event", [1.0, 0.0, 0.0, 0.0], text_hash="old")
+
+        rep = store.rebuild_search_indexes(rebuild_fts=True, rebuild_embeddings=False)
+        assert rep["active_episodes"] == 1
+        assert rep["fts_indexed"] == 1
+        assert rep["purged_embeddings"] >= 2
+
+        # Old superseded episode is absent from FTS & embedding tables...
+        assert store.conn.execute("SELECT COUNT(*) FROM episodes_fts WHERE episode_id=?", (ep_old.id,)).fetchone()[0] == 0
+        assert store.conn.execute("SELECT COUNT(*) FROM episode_embeddings WHERE episode_id=?", (ep_old.id,)).fetchone()[0] == 0
+        assert store.conn.execute("SELECT COUNT(*) FROM episode_view_embeddings WHERE episode_id=?", (ep_old.id,)).fetchone()[0] == 0
+        # ...while append-only episode row and supersession chain remain queryable!
+        assert store.episode_exists(ep_old.id) is True
+        assert store.superseded_map([ep_old.id]).get(ep_old.id) == ep_new.id
+    finally:
+        store.close()

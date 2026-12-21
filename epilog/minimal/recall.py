@@ -143,34 +143,36 @@ def _readable(row: dict) -> bool:
 def _prepare_concept_weights(
     concepts: Sequence[ConceptGroup],
     idf_stats: tuple[int, Mapping[str, int]] | None,
-) -> tuple[bool, float, list[tuple[ConceptGroup, float, bool]]]:
+) -> tuple[bool, float, list[tuple[ConceptGroup, float, bool, bool]]]:
     if not concepts:
         return False, 0.0, []
     if idf_stats is not None and idf_stats[0] >= 20 and idf_stats[1]:
         n_docs, df_map = idf_stats
-        distinctive_cap = max(3, int(0.15 * n_docs))
-        specs: list[tuple[ConceptGroup, float, bool]] = []
+        rare_cap = max(3, int(0.10 * n_docs))
+        ultra_rare_cap = max(2, int(0.03 * n_docs))
+        specs: list[tuple[ConceptGroup, float, bool, bool]] = []
         total_w = 0.0
         for cg in concepts:
             c_df = min(n_docs, sum(int(df_map.get(t, 0)) for t in cg.terms))
             w = max(0.15, math.log(1.0 + (n_docs - c_df + 0.5) / (c_df + 0.5)))
-            is_rare = (0 < c_df <= distinctive_cap) or (
+            is_rare = (0 < c_df <= rare_cap) or (c_df == 0 and cg.has_original_ascii)
+            is_ultra_rare = (0 < c_df <= ultra_rare_cap) or (
                 c_df == 0 and cg.has_original_ascii
             )
-            specs.append((cg, w, is_rare))
+            specs.append((cg, w, is_rare, is_ultra_rare))
             total_w += w
         return True, total_w, specs
     return (
         False,
         float(len(concepts)),
-        [(cg, 1.0, cg.has_original_ascii) for cg in concepts],
+        [(cg, 1.0, cg.has_original_ascii, cg.has_original_ascii) for cg in concepts],
     )
 
 
 def _score_row(
     row: dict,
     want_situation: str,
-    concept_specs: Sequence[tuple[ConceptGroup, float, bool]],
+    concept_specs: Sequence[tuple[ConceptGroup, float, bool, bool]],
     use_idf: bool,
     total_concept_weight: float,
     idf_stats: tuple[int, Mapping[str, int]] | None,
@@ -204,7 +206,10 @@ def _score_row(
     hit_concepts = 0
     hit_weight = 0.0
     eff_units = 0.0
-    distinctive = False
+    has_anchor_hit = False
+    has_orig_ascii_hit = False
+    has_rare_hit = False
+    has_ultra_rare_hit = False
     anchor_ubiq_cap = (
         max(3, int(0.35 * idf_stats[0]))
         if (use_idf and idf_stats is not None)
@@ -212,7 +217,7 @@ def _score_row(
     )
     df_lookup = idf_stats[1] if (use_idf and idf_stats is not None) else {}
 
-    for cg, weight, is_rare in concept_specs:
+    for cg, weight, is_rare, is_ultra_rare in concept_specs:
         ov = cg.terms & ep_toks
         if not ov:
             continue
@@ -224,22 +229,48 @@ def _score_row(
         matched.extend(sorted(orig_ov if orig_ov else ov)[:1])
         if anc_toks and (cg.terms & anc_toks):
             if not use_idf or any(int(df_lookup.get(t, 0)) <= anchor_ubiq_cap for t in (cg.terms & anc_toks)):
-                distinctive = True
+                has_anchor_hit = True
+        if cg.has_original_ascii and orig_ov:
+            if any(
+                tok.isascii() and len(tok) >= 3 and (not use_idf or int(df_lookup.get(tok, 0)) <= anchor_ubiq_cap)
+                for tok in orig_ov
+            ):
+                has_orig_ascii_hit = True
         if is_rare:
-            distinctive = True
-        elif not use_idf and cg.has_original_ascii and bool(cg.original_terms & ep_toks):
-            distinctive = True
+            has_rare_hit = True
+        if is_ultra_rare:
+            has_ultra_rare_hit = True
+
+    idf_cov = (hit_weight / total_concept_weight) if (use_idf and total_concept_weight > 0.0) else 0.0
+    query_has_ascii = any(cg.has_original_ascii for cg, _, _, _ in concept_specs)
+    multi_concept = len(concept_specs) >= 3
+
+    if multi_concept and hit_concepts == 1:
+        distinctive = (
+            has_anchor_hit
+            or has_orig_ascii_hit
+            or (not query_has_ascii and has_ultra_rare_hit and (not use_idf or idf_cov >= 0.25))
+        )
+    else:
+        distinctive = has_anchor_hit or has_orig_ascii_hit or has_rare_hit
 
     if hit_concepts > 0:
         if use_idf and total_concept_weight > 0.0:
-            idf_cov = hit_weight / total_concept_weight
             score += min(0.45, 0.12 * eff_units + 0.15 * idf_cov)
         else:
             score += min(0.40, 0.10 * hit_concepts)
         if distinctive:
             score += 0.10
 
-    strong = situation_hit or distinctive or hit_concepts >= 2
+    multi_hit_ok = hit_concepts >= 2 and not (
+        use_idf
+        and len(concept_specs) >= 5
+        and query_has_ascii
+        and not has_orig_ascii_hit
+        and not has_anchor_hit
+        and idf_cov < 0.22
+    )
+    strong = situation_hit or distinctive or multi_hit_ok
     if score < min_score or not strong:
         return None
     return (

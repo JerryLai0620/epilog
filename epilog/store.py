@@ -658,6 +658,7 @@ class Store:
     def sync_episodes_fts(self, *, rebuild: bool = False) -> int:
         if not getattr(self, "_fts_enabled", False):
             return 0
+        superseded_ids = set(self._all_superseded_map().keys())
         if rebuild:
             self.conn.execute("DELETE FROM episodes_fts")
         else:
@@ -666,15 +667,25 @@ class Store:
                 f" SELECT id FROM episodes WHERE {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
                 f")"
             )
+            if superseded_ids:
+                marks = ",".join("?" for _ in superseded_ids)
+                self.conn.execute(
+                    f"DELETE FROM episodes_fts WHERE episode_id IN ({marks})",
+                    tuple(superseded_ids),
+                )
         missing = self.conn.execute(
             "SELECT id, title, narrative_summary, body, tags, anchors FROM episodes"
             f" WHERE {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
             " AND id NOT IN (SELECT episode_id FROM episodes_fts)"
         ).fetchall()
+        indexed = 0
         for row in missing:
+            if str(row["id"]) in superseded_ids:
+                continue
             self._index_episode_fts(dict(row))
+            indexed += 1
         _bump_store_cache_gen(self.conn)
-        return len(missing)
+        return indexed
 
     def _migrate_columns(self, table: str, wanted: dict[str, str]) -> None:
         have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -1636,6 +1647,7 @@ class Store:
         from .local_embed import embed_missing
 
         with self.write_lock():
+            superseded_ids = set(self._all_superseded_map().keys())
             fts_count = self.sync_episodes_fts(rebuild=True) if rebuild_fts else 0
             purged_legacy = 0
             purged_views = 0
@@ -1645,6 +1657,13 @@ class Store:
                 f")"
             )
             purged_legacy = int(cur_leg.rowcount or 0)
+            if superseded_ids:
+                marks = ",".join("?" for _ in superseded_ids)
+                cur_leg_sup = self.conn.execute(
+                    f"DELETE FROM episode_embeddings WHERE episode_id IN ({marks})",
+                    tuple(superseded_ids),
+                )
+                purged_legacy += int(cur_leg_sup.rowcount or 0)
             try:
                 cur_view = self.conn.execute(
                     f"DELETE FROM episode_view_embeddings WHERE episode_id NOT IN ("
@@ -1652,6 +1671,13 @@ class Store:
                     f")"
                 )
                 purged_views = int(cur_view.rowcount or 0)
+                if superseded_ids:
+                    marks = ",".join("?" for _ in superseded_ids)
+                    cur_view_sup = self.conn.execute(
+                        f"DELETE FROM episode_view_embeddings WHERE episode_id IN ({marks})",
+                        tuple(superseded_ids),
+                    )
+                    purged_views += int(cur_view_sup.rowcount or 0)
             except sqlite3.OperationalError:
                 pass
 
@@ -1661,6 +1687,7 @@ class Store:
                     "SELECT id, title, narrative_summary, body, tags, anchors FROM episodes"
                     f" WHERE {NOT_RETRACTED} AND {NOT_FORGOTTEN} ORDER BY ts ASC"
                 ).fetchall()
+                if str(r["id"]) not in superseded_ids
             ]
             embed_report: dict[str, Any] = {
                 "embedded": 0,
@@ -1880,7 +1907,10 @@ class Store:
             concept_fts_sets.append((cg, frozenset(sub_toks), w))
 
         ubiq_threshold = max(3, int(0.35 * total_docs)) if use_idf else 10**9
-        rare_threshold = max(2, int(0.12 * total_docs)) if use_idf else 0
+        rare_threshold = max(3, int(0.10 * total_docs)) if use_idf else 0
+        ultra_rare_threshold = max(2, int(0.03 * total_docs)) if use_idf else 0
+        query_has_ascii = any(cg.has_original_ascii for cg, _, _ in concept_fts_sets)
+        multi_concept = len(concept_fts_sets) >= 3
 
         scored_items: list[tuple[float, str]] = []
         for item in items:
@@ -1910,6 +1940,8 @@ class Store:
             hit_weight = 0.0
             has_orig_ascii = False
             has_rare_hit = False
+            has_ultra_rare_hit = False
+            has_anchor_hit = bool(overlap & anchor_tokens)
             for cg, c_toks, w in concept_fts_sets:
                 c_ov = c_toks & doc_tokens
                 if not c_ov:
@@ -1917,26 +1949,37 @@ class Store:
                 hit_concepts += 1
                 hit_weight += w
                 if cg.has_original_ascii and any(
-                    tok.isascii() and len(tok) >= 2 and df_map.get(tok, 0) <= ubiq_threshold
+                    tok.isascii()
+                    and len(tok) >= 2
+                    and (not use_idf or df_map.get(tok, 0) <= ubiq_threshold)
                     for tok in (cg.original_terms & doc_tokens)
                 ):
                     has_orig_ascii = True
-                if use_idf and any(0 < df_map.get(tok, 0) <= rare_threshold for tok in c_ov):
-                    has_rare_hit = True
+                if use_idf:
+                    if any(0 < df_map.get(tok, 0) <= rare_threshold for tok in c_ov):
+                        has_rare_hit = True
+                    if any(0 < df_map.get(tok, 0) <= ultra_rare_threshold for tok in c_ov):
+                        has_ultra_rare_hit = True
 
-            strong = (
-                bool(overlap & anchor_tokens)
-                or has_orig_ascii
-                or has_rare_hit
-                or hit_concepts >= 2
-                or (not use_idf and any(tok.isascii() and len(tok) >= 2 for tok in overlap))
+            idf_cov = (hit_weight / total_c_weight) if (use_idf and total_c_weight > 0.0) else 0.0
+            if multi_concept and hit_concepts == 1:
+                rare_ok = (not query_has_ascii) and has_ultra_rare_hit and (not use_idf or idf_cov >= 0.25)
+            else:
+                rare_ok = has_rare_hit
+            multi_hit_ok = hit_concepts >= 2 and not (
+                use_idf
+                and len(concept_fts_sets) >= 5
+                and query_has_ascii
+                and not has_orig_ascii
+                and not has_anchor_hit
+                and idf_cov < 0.22
             )
+            strong = has_anchor_hit or has_orig_ascii or rare_ok or multi_hit_ok
             if not strong:
                 continue
 
             raw_bm25 = max(0.0001, float(item.get("bm25_score") or 0.0))
             if use_idf and total_c_weight > 0.0:
-                idf_cov = hit_weight / total_c_weight
                 adj_bm25 = raw_bm25 * (0.25 + 0.75 * idf_cov)
             else:
                 adj_bm25 = raw_bm25

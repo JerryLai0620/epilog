@@ -315,3 +315,76 @@ def test_summarizer_error_preserves_pending_turns_without_data_loss(tmp_path: Pa
         assert buf.pending_turns("chat-err") == []
     finally:
         store.close()
+
+
+def test_in_distribution_turn_mean_overrides_mismatched_episode_corpus_mean(
+    tmp_path: Path,
+) -> None:
+    """M4 regression: once >=30 turns are observed, SessionBuffer centers with in-distribution turn_mean."""
+    store = Store(tmp_path / "m4_turn_mean.db")
+    try:
+        # Episode corpus has a completely different mean [0, 0, 0, 10] (long structured summaries)
+        for i in range(32):
+            vectors.save_embedding(
+                store.conn,
+                f"ep_sum_{i:02d}",
+                [0.1 * ((i % 3) - 1), 0.1 * ((i % 5) - 2), 0.0, 10.0],
+                text_hash=f"m{i}",
+            )
+
+        # Conversational turns live in a shifted subspace with shared bias [10, 0, 0, 0]
+        def _turn_embed(texts: Sequence[str]) -> list[list[float]]:
+            out: list[list[float]] = []
+            for text in texts:
+                low = text.lower()
+                if "topic_a" in low:
+                    out.append([10.0, 1.0, 0.0, 0.0])
+                elif "topic_b" in low:
+                    out.append([10.0, -1.0, 0.0, 0.0])
+                else:
+                    out.append([10.0, 0.0, 1.0, 0.0])
+            return out
+
+        buf = SessionBuffer(store, _simple_summarizer, embed_fn=_turn_embed)
+        # Observe 30 turns across chats so in-distribution turn_mean (~[10, 0, 0, 0]) activates.
+        for i in range(30):
+            tag = "topic_a" if i % 2 == 0 else "topic_b"
+            buf.append(f"warm-{i // 10}", f"{tag} warm turn {i}", ts=_ts(i * 0.1), turn_id=f"w{i}")
+
+        # Now on a fresh chat: 4 turns of topic_a followed by 2 turns of topic_b MUST split!
+        # (With mismatched episode mean [0,0,0,10], centered cosine between topic_a & topic_b would be +0.98!)
+        for i in range(4):
+            assert buf.append("live-chat", f"topic_a line {i}", ts=_ts(50 + i), turn_id=f"a{i}") == []
+        assert buf.append("live-chat", "topic_b line 1", ts=_ts(54), turn_id="b1") == []
+        flushed = buf.append("live-chat", "topic_b line 2", ts=_ts(55), turn_id="b2")
+        assert len(flushed) == 1
+        assert flushed[0].reason == "semantic_shift"
+        assert flushed[0].turn_count == 4
+        assert [t.turn_id for t in buf.pending_turns("live-chat")] == ["b1", "b2"]
+    finally:
+        store.close()
+
+
+def test_settle_turns_runs_episode_embedding_outside_write_lock(tmp_path: Path) -> None:
+    """Minor 1 regression: ONNX / host embed_fn during flush must not run while holding store.write_lock()."""
+    from epilog.store import _WRITE_LOCK_STATE
+
+    store = Store(tmp_path / "lock_check.db")
+    try:
+        lock_held_during_embed: list[bool] = []
+
+        def _lock_checking_embed(texts: Sequence[str]) -> list[list[float]]:
+            held = getattr(_WRITE_LOCK_STATE, "held", None) or {}
+            is_held = str(store.path.resolve()) in held
+            lock_held_during_embed.append(is_held)
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        buf = SessionBuffer(store, _simple_summarizer, embed_fn=_lock_checking_embed)
+        buf.append("c-lock", "SQLite lock test", ts=_ts(0), turn_id="l1")
+        lock_held_during_embed.clear()
+        res = buf.flush_chat("c-lock", now=_ts(1))
+        assert res is not None
+        assert lock_held_during_embed  # embed_fn was called for summary & episode views
+        assert all(not held for held in lock_held_during_embed)
+    finally:
+        store.close()
