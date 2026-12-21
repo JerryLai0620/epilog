@@ -666,7 +666,7 @@ class Stance:
         )
         stamp = ts or iso()
         ep = Episode(
-            id=f"{id_prefix}_{now().strftime('%Y%m%d%H%M%S')}_{digest(title + safe_body + stamp)[:6]}",
+            id=f"{id_prefix}_{now().strftime('%Y%m%d%H%M%S')}_{digest(title + safe_body + stamp + str(supersedes or ''))[:6]}",
             kind=kind,
             owner=owner,
             ts=stamp,

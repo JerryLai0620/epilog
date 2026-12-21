@@ -336,6 +336,33 @@ CREATE TABLE IF NOT EXISTS rolling_memories (
 );
 CREATE INDEX IF NOT EXISTS idx_rolling_memories_chat ON rolling_memories(chat, updated_at);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session_ts ON chat_messages(session, ts);
+
+CREATE TABLE IF NOT EXISTS pending_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL DEFAULT '',
+    ts TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    speaker TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    token_count INTEGER NOT NULL DEFAULT 0,
+    vector BLOB,
+    low_sim_streak INTEGER NOT NULL DEFAULT 0,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_turns_chat_seq
+    ON pending_turns(chat_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS session_merge_windows (
+    chat_id TEXT PRIMARY KEY,
+    episode_id TEXT NOT NULL,
+    flushed_at TEXT NOT NULL,
+    summary_text TEXT NOT NULL DEFAULT '',
+    vector BLOB,
+    turns_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
 """
 
 NOT_RETRACTED = "id NOT IN (SELECT episode_id FROM episode_retractions)"
