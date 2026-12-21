@@ -5,6 +5,7 @@ import threading
 from functools import lru_cache
 from typing import Any
 
+from .query_norm import normalize_query
 from .vectors import EMBED_MODEL
 
 QUERY_PREFIX = "query: "
@@ -60,7 +61,39 @@ def query_vector(text: str) -> list[float] | None:
     return list(vector) if vector else None
 
 
+@lru_cache(maxsize=CACHE_SIZE)
+def _embed_pair_cached(raw_key: str, core_key: str) -> tuple[tuple[float, ...], ...]:
+    if not core_key or core_key == raw_key:
+        single = _embed_cached(raw_key)
+        return (single,) if single else ()
+    engine = _engine()
+    if engine is None:
+        return ()
+    try:
+        with _EMBED_LOCK:
+            vectors = list(engine.embed([QUERY_PREFIX + raw_key, QUERY_PREFIX + core_key]))
+    except Exception:  # noqa: BLE001
+        return ()
+    out: list[tuple[float, ...]] = []
+    for vec in vectors:
+        tup = tuple(float(value) for value in vec)
+        if tup:
+            out.append(tup)
+    return tuple(out)
+
+
+def query_vectors(text: str) -> list[list[float]]:
+    """Return ``[raw_vec]`` or ``[raw_vec, core_vec]`` when recall framing is stripped."""
+    norm = normalize_query(text)
+    if not norm.raw:
+        return []
+    core = norm.core if norm.has_deframed_core else ""
+    vecs = _embed_pair_cached(norm.raw, core)
+    return [list(v) for v in vecs]
+
+
 def reset() -> None:
     _ENGINE.clear()
     _ENGINE_MISSING[0] = False
     _embed_cached.cache_clear()
+    _embed_pair_cached.cache_clear()

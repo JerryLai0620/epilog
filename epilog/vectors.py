@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
 from .episode import parse_anchors
+from .episode_format import HEADERS as _SECTION_HEADERS
 
 try:  # pragma: no cover - optional accelerator; pure-Python fallback always preserved
     import numpy as _np
@@ -20,6 +21,8 @@ HAS_NUMPY: bool = _np is not None
 
 EMBED_MODEL = "intfloat/multilingual-e5-small"
 EMBED_DIM = 384
+EMBED_VIEWS: tuple[str, ...] = ("event", "full")
+_REFLECTION_HEADERS: tuple[str, ...] = _SECTION_HEADERS[1:]
 
 _CACHE_LOCK = threading.RLock()
 # Per-DB write generation counter incremented on every embedding mutation.
@@ -28,16 +31,16 @@ _DB_WRITE_GEN: dict[str, int] = {}
 _CONN_DATA_VERSION: dict[int, int] = {}
 # Cached centered corpora keyed by (db_key, model) -> (version_tuple, CenteredVectors, mean).
 _CORPUS_CACHE: dict[
-    tuple[str, str], tuple[tuple[int, int, int, str], "CenteredVectors", list[float]]
+    tuple[str, str], tuple[tuple[Any, ...], "CenteredVectors", list[float]]
 ] = {}
 _MAX_CACHED_CORPORA = 32
 _MAX_TRACKED_CONNS = 256
 
 
 class CenteredVectors(Mapping[str, list[float]]):
-    """Read-only mapping of centered unit vectors with an optional NumPy matrix backing."""
+    """Read-only mapping of centered unit vectors with optional multi-view MaxSim."""
 
-    __slots__ = ("ids", "id_to_index", "matrix", "_dict")
+    __slots__ = ("ids", "id_to_index", "matrix", "_dict", "extra_views")
 
     def __init__(
         self,
@@ -45,11 +48,15 @@ class CenteredVectors(Mapping[str, list[float]]):
         *,
         matrix: Any = None,
         vectors: dict[str, list[float]] | None = None,
+        extra_views: Mapping[str, tuple["CenteredVectors", list[float]]] | None = None,
     ) -> None:
         self.ids: tuple[str, ...] = tuple(str(i) for i in ids)
         self.id_to_index: dict[str, int] = {eid: idx for idx, eid in enumerate(self.ids)}
         self.matrix = matrix
         self._dict: dict[str, list[float]] | None = vectors
+        self.extra_views: dict[str, tuple["CenteredVectors", list[float]]] = (
+            dict(extra_views) if extra_views else {}
+        )
 
     def __getitem__(self, key: str) -> list[float]:
         if self._dict is not None:
@@ -175,6 +182,173 @@ class CenteredVectors(Mapping[str, list[float]]):
         scored_py.sort(key=lambda pair: (-pair[1], pair[0]))
         return scored_py[:k] if k > 0 else scored_py
 
+    def _dense_scores_for_projected(self, projected_vec: Sequence[float]) -> list[float] | Any:
+        """Compute cosine against every row in ``self.ids`` in index order."""
+        n = len(self.ids)
+        if n == 0 or not projected_vec:
+            return _np.zeros(0, dtype=_np.float64) if HAS_NUMPY else []
+        if HAS_NUMPY and self.matrix is not None:
+            q = _np.asarray(projected_vec, dtype=_np.float64)
+            if q.ndim != 1 or q.shape[0] != self.matrix.shape[1]:
+                return _np.zeros(0, dtype=_np.float64)
+            q_norm = float(_np.linalg.norm(q))
+            if q_norm == 0.0:
+                return _np.zeros(n, dtype=_np.float64)
+            scores = self.matrix @ (q / q_norm)
+            _np.clip(scores, -1.0, 1.0, out=scores)
+            return scores
+        vec_map = self.as_dict()
+        out_py: list[float] = []
+        for eid in self.ids:
+            vec = vec_map.get(eid)
+            if not vec:
+                out_py.append(0.0)
+                continue
+            try:
+                out_py.append(cosine(projected_vec, vec))
+            except ValueError:
+                out_py.append(0.0)
+        return out_py
+
+    def score_raw_queries(
+        self,
+        raw_queries: Sequence[Sequence[float]],
+        primary_mean: Sequence[float],
+        *,
+        floor: float = -1.0,
+        k: int = 0,
+        exclude: Iterable[str] = (),
+        subset_ids: Iterable[str] | None = None,
+    ) -> tuple[list[tuple[str, float]], float, float]:
+        """MaxSim score across multiple query variants and all indexed views.
+
+        Returns ``(top_hits, corpus_mean_sim, corpus_std_sim)``.
+        """
+        n = len(self.ids)
+        if n == 0 or not raw_queries:
+            return [], 0.0, 0.0
+        valid_queries = [q for q in raw_queries if q]
+        if not valid_queries:
+            return [], 0.0, 0.0
+        excluded = {str(item) for item in exclude} if exclude else set()
+
+        if HAS_NUMPY and self.matrix is not None:
+            best = _np.full(n, -1.0, dtype=_np.float64)
+            has_any = False
+            for rq in valid_queries:
+                try:
+                    pq = center_query(rq, primary_mean)
+                except ValueError:
+                    continue
+                arr = self._dense_scores_for_projected(pq)
+                if arr.size == n:
+                    _np.maximum(best, arr, out=best)
+                    has_any = True
+            for view_cv, view_mean in self.extra_views.values():
+                if not len(view_cv):
+                    continue
+                aligned_idx = [self.id_to_index.get(eid, -1) for eid in view_cv.ids]
+                valid_pairs = [(v_i, p_i) for v_i, p_i in enumerate(aligned_idx) if p_i >= 0]
+                if not valid_pairs:
+                    continue
+                v_indices = [pair[0] for pair in valid_pairs]
+                p_indices = [pair[1] for pair in valid_pairs]
+                for rq in valid_queries:
+                    try:
+                        pq_v = center_query(rq, view_mean)
+                    except ValueError:
+                        continue
+                    v_arr = view_cv._dense_scores_for_projected(pq_v)
+                    if isinstance(v_arr, _np.ndarray) and v_arr.size == len(view_cv.ids):
+                        best[p_indices] = _np.maximum(best[p_indices], v_arr[v_indices])
+                        has_any = True
+            if not has_any:
+                return [], 0.0, 0.0
+            mu = float(best.mean())
+            sd = float(best.std())
+            if subset_ids is not None:
+                scored_sub: list[tuple[str, float]] = []
+                seen: set[str] = set()
+                for raw_id in subset_ids:
+                    eid = str(raw_id)
+                    if not eid or eid in seen or eid in excluded:
+                        continue
+                    idx = self.id_to_index.get(eid)
+                    if idx is not None:
+                        seen.add(eid)
+                        val = float(best[idx])
+                        if val >= floor:
+                            scored_sub.append((eid, val))
+                scored_sub.sort(key=lambda pair: (-pair[1], pair[0]))
+                return (scored_sub[:k] if k > 0 else scored_sub), mu, sd
+            indices = _np.flatnonzero(best >= floor)
+            if indices.size == 0:
+                return [], mu, sd
+            vals = best[indices].tolist()
+            scored_all = [
+                (self.ids[idx], float(val))
+                for idx, val in zip(indices.tolist(), vals)
+                if self.ids[idx] not in excluded
+            ]
+            scored_all.sort(key=lambda pair: (-pair[1], pair[0]))
+            return (scored_all[:k] if k > 0 else scored_all), mu, sd
+
+        # Pure-Python fallback with exact arithmetic parity
+        best_py = [-1.0] * n
+        has_any_py = False
+        for rq in valid_queries:
+            try:
+                pq = center_query(rq, primary_mean)
+            except ValueError:
+                continue
+            arr_py = self._dense_scores_for_projected(pq)
+            if len(arr_py) == n:
+                for i, val in enumerate(arr_py):
+                    if val > best_py[i]:
+                        best_py[i] = val
+                has_any_py = True
+        for view_cv, view_mean in self.extra_views.values():
+            if not len(view_cv):
+                continue
+            for rq in valid_queries:
+                try:
+                    pq_v = center_query(rq, view_mean)
+                except ValueError:
+                    continue
+                v_arr_py = view_cv._dense_scores_for_projected(pq_v)
+                if len(v_arr_py) == len(view_cv.ids):
+                    for eid, val in zip(view_cv.ids, v_arr_py):
+                        p_idx = self.id_to_index.get(eid)
+                        if p_idx is not None and val > best_py[p_idx]:
+                            best_py[p_idx] = val
+                    has_any_py = True
+        if not has_any_py:
+            return [], 0.0, 0.0
+        mu_py = sum(best_py) / n
+        sd_py = math.sqrt(sum((x - mu_py) * (x - mu_py) for x in best_py) / n)
+        scored_out: list[tuple[str, float]] = []
+        if subset_ids is not None:
+            seen_py: set[str] = set()
+            for raw_id in subset_ids:
+                eid = str(raw_id)
+                if not eid or eid in seen_py or eid in excluded:
+                    continue
+                idx = self.id_to_index.get(eid)
+                if idx is not None:
+                    seen_py.add(eid)
+                    val = best_py[idx]
+                    if val >= floor:
+                        scored_out.append((eid, val))
+        else:
+            for idx, eid in enumerate(self.ids):
+                if eid in excluded:
+                    continue
+                val = best_py[idx]
+                if val >= floor:
+                    scored_out.append((eid, val))
+        scored_out.sort(key=lambda pair: (-pair[1], pair[0]))
+        return (scored_out[:k] if k > 0 else scored_out), mu_py, sd_py
+
 
 def _field(ep: Any, name: str, default: str = "") -> str:
     if isinstance(ep, Mapping):
@@ -205,7 +379,7 @@ def _anchors(ep: Any) -> str:
 
 
 def episode_text(ep: Any) -> str:
-    """Canonical embedding text for an Episode (dict row or dataclass)."""
+    """Canonical full embedding text for an Episode (dict row or dataclass)."""
     base = "\n".join(
         (
             _field(ep, "title"),
@@ -216,6 +390,50 @@ def episode_text(ep: Any) -> str:
     )
     extra = _anchors(ep)
     return f"{base}\n{extra}" if extra else base
+
+
+def _extract_factual_body(body: str) -> str:
+    """Isolate the factual ``【內容】`` section when four-part format is present."""
+    text = str(body or "").strip()
+    if not text:
+        return ""
+    cut_positions = [text.find(hdr) for hdr in _REFLECTION_HEADERS if text.find(hdr) >= 0]
+    if cut_positions:
+        text = text[: min(cut_positions)].strip()
+    content_hdr = _SECTION_HEADERS[0]
+    if text.startswith(content_hdr):
+        text = text[len(content_hdr) :].strip()
+    return text
+
+
+def episode_event_text(ep: Any) -> str:
+    """Focused factual-event embedding text stripped of reflective monologue sections."""
+    title = _field(ep, "title").strip()
+    summary = _field(ep, "narrative_summary").strip()
+    factual_body = _extract_factual_body(_field(ep, "body"))
+    tags = _tags(ep).strip()
+    anchors = _anchors(ep).strip()
+
+    parts: list[str] = []
+    if title:
+        parts.append(title)
+    if summary and summary != title and summary != factual_body:
+        parts.append(summary)
+    if factual_body and factual_body != title:
+        parts.append(factual_body)
+    if tags:
+        parts.append(tags)
+    if anchors:
+        parts.append(anchors)
+    return "\n".join(parts)
+
+
+def episode_view_texts(ep: Any) -> dict[str, str]:
+    """Return canonical texts for all multi-view embedding perspectives."""
+    return {
+        "event": episode_event_text(ep),
+        "full": episode_text(ep),
+    }
 
 
 def text_hash(text: str) -> str:
@@ -360,13 +578,42 @@ def save_embedding(
     bump_embedding_write_gen(conn)
 
 
+def save_view_embedding(
+    conn: Any,
+    episode_id: str,
+    view: str,
+    vec: Iterable[float],
+    *,
+    model: str = EMBED_MODEL,
+    text_hash: str = "",
+    now: str | None = None,
+) -> None:
+    """Persist one named view embedding (e.g. ``event`` or ``full``)."""
+    values = [float(x) for x in vec]
+    conn.execute(
+        "INSERT OR REPLACE INTO episode_view_embeddings"
+        " (episode_id, view, model, dim, vector, text_hash, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            str(episode_id),
+            str(view),
+            str(model),
+            len(values),
+            pack_vector(values),
+            str(text_hash or ""),
+            str(now) if now is not None else _now_iso(),
+        ),
+    )
+    bump_embedding_write_gen(conn)
+
+
 def delete_embedding(
     conn: Any,
     episode_id: str,
     *,
     model: str | None = None,
 ) -> int:
-    """Delete stored embedding(s) for ``episode_id`` and invalidate vector cache."""
+    """Delete stored embedding(s) across legacy and multi-view tables."""
     if model is not None:
         cur = conn.execute(
             "DELETE FROM episode_embeddings WHERE episode_id=? AND model=?",
@@ -377,8 +624,39 @@ def delete_embedding(
             "DELETE FROM episode_embeddings WHERE episode_id=?",
             (str(episode_id),),
         )
+    deleted = int(cur.rowcount or 0)
+    try:
+        if model is not None:
+            vcur = conn.execute(
+                "DELETE FROM episode_view_embeddings WHERE episode_id=? AND model=?",
+                (str(episode_id), str(model)),
+            )
+        else:
+            vcur = conn.execute(
+                "DELETE FROM episode_view_embeddings WHERE episode_id=?",
+                (str(episode_id),),
+            )
+        deleted += int(vcur.rowcount or 0)
+    except Exception:  # noqa: BLE001 - table optional on legacy read-only DBs
+        pass
     bump_embedding_write_gen(conn)
-    return int(cur.rowcount or 0)
+    return deleted
+
+
+def load_view_embeddings(
+    conn: Any,
+    view: str,
+    *,
+    model: str = EMBED_MODEL,
+) -> dict[str, list[float]]:
+    try:
+        rows = conn.execute(
+            "SELECT episode_id, vector FROM episode_view_embeddings WHERE model=? AND view=?",
+            (str(model), str(view)),
+        ).fetchall()
+    except Exception:  # noqa: BLE001
+        return {}
+    return {str(row[0]): unpack_vector(bytes(row[1])) for row in rows}
 
 
 def load_embeddings(conn: Any, *, model: str = EMBED_MODEL) -> dict[str, list[float]]:
@@ -402,67 +680,9 @@ def _center_matrix_numpy(ids: list[str], mat: Any) -> tuple[CenteredVectors, lis
     return CenteredVectors(ids, matrix=normalized), mean_arr.tolist()
 
 
-def load_centered_corpus(
-    conn: Any,
-    *,
-    model: str = EMBED_MODEL,
-) -> tuple[CenteredVectors, list[float]]:
-    """Load, mean-center, and cache embeddings using ``(data_version, write_gen)``."""
-    model_str = str(model)
-    db_key = _conn_db_key(conn)
-    dv = _conn_data_version(conn)
-    conn_id = id(conn)
-
-    # Cheap metadata fingerprint alongside (data_version, write_gen) to catch
-    # both raw SQL mutations and brand-new connections observing external updates.
-    try:
-        meta_row = conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(updated_at), '')"
-            " FROM episode_embeddings WHERE model=?",
-            (model_str,),
-        ).fetchone()
-        if meta_row is None:
-            row_count, max_rowid, max_updated = 0, 0, ""
-        else:
-            row_count = int(meta_row[0] or 0)
-            max_rowid = int(meta_row[1] or 0)
-            max_updated = str(meta_row[2] or "")
-    except Exception:  # noqa: BLE001
-        return CenteredVectors(()), []
-
-    with _CACHE_LOCK:
-        prev_dv = _CONN_DATA_VERSION.get(conn_id)
-        if prev_dv is not None and dv != prev_dv:
-            # Another connection committed to this DB; bump process-wide write_gen.
-            _DB_WRITE_GEN[db_key] = _DB_WRITE_GEN.get(db_key, 0) + 1
-        _CONN_DATA_VERSION[conn_id] = dv
-        if len(_CONN_DATA_VERSION) > _MAX_TRACKED_CONNS:
-            _CONN_DATA_VERSION.clear()
-            _CONN_DATA_VERSION[conn_id] = dv
-
-        write_gen = _DB_WRITE_GEN.get(db_key, 0)
-        version = (write_gen, row_count, max_rowid, max_updated)
-        cache_key = (db_key, model_str)
-        cached = _CORPUS_CACHE.get(cache_key)
-        if cached is not None and cached[0] == version:
-            return cached[1], cached[2]
-
-    if row_count == 0:
-        empty = CenteredVectors(())
-        with _CACHE_LOCK:
-            _CORPUS_CACHE[cache_key] = (version, empty, [])
-        return empty, []
-
-    rows = conn.execute(
-        "SELECT episode_id, vector FROM episode_embeddings WHERE model=?",
-        (model_str,),
-    ).fetchall()
+def _build_centered_from_rows(rows: Sequence[Any]) -> tuple[CenteredVectors, list[float]]:
     if not rows:
-        empty = CenteredVectors(())
-        with _CACHE_LOCK:
-            _CORPUS_CACHE[cache_key] = (version, empty, [])
-        return empty, []
-
+        return CenteredVectors(()), []
     if HAS_NUMPY:
         ids: list[str] = []
         blobs: list[bytes] = []
@@ -485,13 +705,129 @@ def load_centered_corpus(
             dim = byte_len // 4
             buf = b"".join(blobs)
             mat = _np.frombuffer(buf, dtype="<f4").reshape(len(ids), dim).astype(_np.float64)
-            centered, mean = _center_matrix_numpy(ids, mat)
+            return _center_matrix_numpy(ids, mat)
+        return CenteredVectors(()), []
+    raw = {str(row[0]): unpack_vector(bytes(row[1])) for row in rows}
+    centered_dict, mean = _center_corpus_python(raw)
+    return CenteredVectors(list(centered_dict.keys()), vectors=centered_dict), mean
+
+
+def load_centered_corpus(
+    conn: Any,
+    *,
+    model: str = EMBED_MODEL,
+) -> tuple[CenteredVectors, list[float]]:
+    """Load, mean-center, and cache legacy + multi-view embeddings."""
+    model_str = str(model)
+    db_key = _conn_db_key(conn)
+    dv = _conn_data_version(conn)
+    conn_id = id(conn)
+
+    # Cheap metadata fingerprint across both legacy and multi-view tables.
+    try:
+        meta_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(updated_at), '')"
+            " FROM episode_embeddings WHERE model=?",
+            (model_str,),
+        ).fetchone()
+        if meta_row is None:
+            row_count, max_rowid, max_updated = 0, 0, ""
         else:
-            centered, mean = CenteredVectors(()), []
-    else:
-        raw = {str(row[0]): unpack_vector(bytes(row[1])) for row in rows}
-        centered_dict, mean = _center_corpus_python(raw)
-        centered = CenteredVectors(list(centered_dict.keys()), vectors=centered_dict)
+            row_count = int(meta_row[0] or 0)
+            max_rowid = int(meta_row[1] or 0)
+            max_updated = str(meta_row[2] or "")
+    except Exception:  # noqa: BLE001
+        row_count, max_rowid, max_updated = 0, 0, ""
+
+    try:
+        vmeta_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(updated_at), '')"
+            " FROM episode_view_embeddings WHERE model=?",
+            (model_str,),
+        ).fetchone()
+        if vmeta_row is None:
+            v_count, v_max_rowid, v_max_updated = 0, 0, ""
+        else:
+            v_count = int(vmeta_row[0] or 0)
+            v_max_rowid = int(vmeta_row[1] or 0)
+            v_max_updated = str(vmeta_row[2] or "")
+    except Exception:  # noqa: BLE001
+        v_count, v_max_rowid, v_max_updated = 0, 0, ""
+
+    if row_count == 0 and v_count == 0:
+        with _CACHE_LOCK:
+            _CONN_DATA_VERSION[conn_id] = dv
+            write_gen = _DB_WRITE_GEN.get(db_key, 0)
+            version = (write_gen, 0, 0, "", 0, 0, "")
+            cache_key = (db_key, model_str)
+            cached = _CORPUS_CACHE.get(cache_key)
+            if cached is not None and cached[0] == version:
+                return cached[1], cached[2]
+            empty = CenteredVectors(())
+            _CORPUS_CACHE[cache_key] = (version, empty, [])
+            return empty, []
+
+    with _CACHE_LOCK:
+        prev_dv = _CONN_DATA_VERSION.get(conn_id)
+        if prev_dv is not None and dv != prev_dv:
+            _DB_WRITE_GEN[db_key] = _DB_WRITE_GEN.get(db_key, 0) + 1
+        _CONN_DATA_VERSION[conn_id] = dv
+        if len(_CONN_DATA_VERSION) > _MAX_TRACKED_CONNS:
+            _CONN_DATA_VERSION.clear()
+            _CONN_DATA_VERSION[conn_id] = dv
+
+        write_gen = _DB_WRITE_GEN.get(db_key, 0)
+        version = (
+            write_gen,
+            row_count,
+            max_rowid,
+            max_updated,
+            v_count,
+            v_max_rowid,
+            v_max_updated,
+        )
+        cache_key = (db_key, model_str)
+        cached = _CORPUS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == version:
+            return cached[1], cached[2]
+
+    full_by_id: dict[str, bytes] = {}
+    if row_count > 0:
+        for row in conn.execute(
+            "SELECT episode_id, vector FROM episode_embeddings WHERE model=?",
+            (model_str,),
+        ).fetchall():
+            full_by_id[str(row[0])] = bytes(row[1])
+
+    event_rows: list[tuple[str, bytes]] = []
+    if v_count > 0:
+        for row in conn.execute(
+            "SELECT episode_id, view, vector FROM episode_view_embeddings WHERE model=?",
+            (model_str,),
+        ).fetchall():
+            eid = str(row[0])
+            view_name = str(row[1])
+            blob = bytes(row[2])
+            if view_name == "full":
+                full_by_id[eid] = blob
+            elif view_name == "event":
+                event_rows.append((eid, blob))
+
+    # Ensure every episode with an event view also has a primary slot so ids is complete.
+    for eid, blob in event_rows:
+        full_by_id.setdefault(eid, blob)
+
+    if not full_by_id:
+        empty = CenteredVectors(())
+        with _CACHE_LOCK:
+            _CORPUS_CACHE[cache_key] = (version, empty, [])
+        return empty, []
+
+    centered, mean = _build_centered_from_rows(list(full_by_id.items()))
+    if event_rows and len(centered):
+        event_cv, event_mean = _build_centered_from_rows(event_rows)
+        if len(event_cv):
+            centered.extra_views["event"] = (event_cv, event_mean)
 
     with _CACHE_LOCK:
         if len(_CORPUS_CACHE) >= _MAX_CACHED_CORPORA:

@@ -1,13 +1,16 @@
 """Pure lexical + RRF recall powered by the unified read-time scoring pipeline."""
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime
 from functools import lru_cache
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..episode import parse_anchors
+from ..query_norm import CJK_FRAMING_STOP, cjk_segments, normalize_query
 from ..scoring import (
     DECAY_FLOOR,
     DECAY_HALF_LIFE_DAYS,
@@ -23,7 +26,7 @@ from ..scoring import (
 )
 from ..situations import CANONICAL_SITUATIONS, normalise_situation_class
 from ..store import episode_readable
-from ..synonyms import expand_set
+from ..synonyms import ConceptGroup, expand_concepts, expand_set
 from ..vectors import HAS_NUMPY, CenteredVectors, cosine
 from .contracts import Evidence
 
@@ -58,8 +61,8 @@ SITUATION_NAMES = frozenset(CANONICAL_SITUATIONS)
 _STOP = {"既", "嘅", "係", "同", "我", "你", "佢", "地", "得", "啦", "喇", "咗", "嘢", "一", "個", "就", "都", "唔"}
 
 SEMANTIC_FLOOR = 0.20
-FTS_TOP_K = 10
-SEMANTIC_TOP_K = 8
+FTS_TOP_K = 24
+SEMANTIC_TOP_K = 20
 LINK_TOP_K = 5
 RRF_K = 60
 FTS_WEIGHT = 1.15
@@ -94,12 +97,23 @@ def situation_from_tags(tags: str) -> str:
 def topics(text: str) -> set[str]:
     low = _normalise(text)
     words = set(re.findall(r"[a-z0-9_]+", low))
-    for run in re.findall(r"[\u4e00-\u9fff]+", low):
+    for run in cjk_segments(low, keep_boundaries=True):
         if len(run) <= 2:
             words.add(run)
         else:
             words.update(run[i : i + 2] for i in range(len(run) - 1))
     return {w for w in words if w and w not in _STOP}
+
+
+def _query_concepts(text: str) -> tuple[ConceptGroup, ...]:
+    norm = normalize_query(text)
+    if norm.has_deframed_core:
+        core_toks = sorted(t for t in topics(norm.core) if t not in CJK_FRAMING_STOP)
+        if core_toks:
+            return expand_concepts(core_toks)
+    raw_toks = sorted(topics(text))
+    non_framing = [t for t in raw_toks if t not in CJK_FRAMING_STOP]
+    return expand_concepts(non_framing if non_framing else raw_toks)
 
 
 @lru_cache(maxsize=2048)
@@ -126,10 +140,40 @@ def _readable(row: dict) -> bool:
     )
 
 
+def _prepare_concept_weights(
+    concepts: Sequence[ConceptGroup],
+    idf_stats: tuple[int, Mapping[str, int]] | None,
+) -> tuple[bool, float, list[tuple[ConceptGroup, float, bool]]]:
+    if not concepts:
+        return False, 0.0, []
+    if idf_stats is not None and idf_stats[0] >= 20 and idf_stats[1]:
+        n_docs, df_map = idf_stats
+        distinctive_cap = max(3, int(0.15 * n_docs))
+        specs: list[tuple[ConceptGroup, float, bool]] = []
+        total_w = 0.0
+        for cg in concepts:
+            c_df = min(n_docs, sum(int(df_map.get(t, 0)) for t in cg.terms))
+            w = max(0.15, math.log(1.0 + (n_docs - c_df + 0.5) / (c_df + 0.5)))
+            is_rare = (0 < c_df <= distinctive_cap) or (
+                c_df == 0 and cg.has_original_ascii
+            )
+            specs.append((cg, w, is_rare))
+            total_w += w
+        return True, total_w, specs
+    return (
+        False,
+        float(len(concepts)),
+        [(cg, 1.0, cg.has_original_ascii) for cg in concepts],
+    )
+
+
 def _score_row(
     row: dict,
     want_situation: str,
-    want_topics: frozenset[str] | set[str],
+    concept_specs: Sequence[tuple[ConceptGroup, float, bool]],
+    use_idf: bool,
+    total_concept_weight: float,
+    idf_stats: tuple[int, Mapping[str, int]] | None,
     min_score: float,
 ) -> tuple[Evidence, str, str] | None:
     body = str(row.get("body") or "")
@@ -153,15 +197,49 @@ def _score_row(
     elif want_situation != "unknown" and have_situation and have_situation not in SITUATION_NAMES:
         score += 0.15
         matched.append(have_situation)
-    overlap = want_topics & _episode_topics(title, body, tags, anchors_joined)
-    anchor_hit = bool(anchors_joined and (want_topics & _anchor_topics(anchors_joined)))
-    distinctive = anchor_hit or any(len(token) >= 3 and token.isascii() for token in overlap)
-    if overlap:
-        score += min(0.40, 0.10 * len(overlap))
+
+    ep_toks = _episode_topics(title, body, tags, anchors_joined)
+    anc_toks = _anchor_topics(anchors_joined) if anchors_joined else frozenset()
+
+    hit_concepts = 0
+    hit_weight = 0.0
+    eff_units = 0.0
+    distinctive = False
+    anchor_ubiq_cap = (
+        max(3, int(0.35 * idf_stats[0]))
+        if (use_idf and idf_stats is not None)
+        else 10**9
+    )
+    df_lookup = idf_stats[1] if (use_idf and idf_stats is not None) else {}
+
+    for cg, weight, is_rare in concept_specs:
+        ov = cg.terms & ep_toks
+        if not ov:
+            continue
+        hit_concepts += 1
+        hit_weight += weight
+        eff_units += min(1.8, weight / 2.2) if use_idf else 1.0
+        # Prefer original query token in matched trace for explainability
+        orig_ov = cg.original_terms & ep_toks
+        matched.extend(sorted(orig_ov if orig_ov else ov)[:1])
+        if anc_toks and (cg.terms & anc_toks):
+            if not use_idf or any(int(df_lookup.get(t, 0)) <= anchor_ubiq_cap for t in (cg.terms & anc_toks)):
+                distinctive = True
+        if is_rare:
+            distinctive = True
+        elif not use_idf and cg.has_original_ascii and bool(cg.original_terms & ep_toks):
+            distinctive = True
+
+    if hit_concepts > 0:
+        if use_idf and total_concept_weight > 0.0:
+            idf_cov = hit_weight / total_concept_weight
+            score += min(0.45, 0.12 * eff_units + 0.15 * idf_cov)
+        else:
+            score += min(0.40, 0.10 * hit_concepts)
         if distinctive:
             score += 0.10
-        matched.extend(sorted(overlap))
-    strong = situation_hit or distinctive or len(overlap) >= 2
+
+    strong = situation_hit or distinctive or hit_concepts >= 2
     if score < min_score or not strong:
         return None
     return (
@@ -171,8 +249,8 @@ def _score_row(
             narrative=str(row.get("narrative_summary") or body)[:1200],
             situation_class=have_situation,
             tags=tuple(t.strip() for t in tags.split(",") if t.strip()),
-            score=round(score, 3),
-            matched=tuple(matched),
+            score=round(score, 4),
+            matched=tuple(dict.fromkeys(matched)),
             kind=str(row.get("kind") or ""),
             unapproved=(review not in ("approved", "provisional")),
             review_status=review or "unreviewed",
@@ -201,17 +279,49 @@ def _fused_key(hit: tuple[Evidence, str, str], want_situation: str) -> tuple:
     return (-round(ev.fused, 9),) + _rank_key(hit, want_situation)
 
 
+def _pool_idf_stats(rows: Sequence[dict]) -> tuple[int, dict[str, int]] | None:
+    n = len(rows)
+    if n < 30:
+        return None
+    counts: Counter[str] = Counter()
+    for row in rows:
+        anchors_joined = " ".join(parse_anchors(row.get("anchors")))
+        ep_toks = _episode_topics(
+            str(row.get("title") or ""),
+            str(row.get("body") or ""),
+            str(row.get("tags") or ""),
+            anchors_joined,
+        )
+        counts.update(ep_toks)
+    return n, dict(counts)
+
+
 def lexical_hits(
     candidates: Iterable[dict],
     text: str,
     *,
     min_score: float = 0.20,
+    idf_stats: tuple[int, Mapping[str, int]] | None = None,
 ) -> list[tuple[Evidence, str, str]]:
+    rows = candidates if isinstance(candidates, list) else list(candidates)
     want_situation = situation_of(text)
-    want_topics = expand_set(topics(text))
+    concepts = _query_concepts(text)
+    effective_idf = idf_stats if idf_stats is not None else _pool_idf_stats(rows)
+    use_idf, total_w, specs = _prepare_concept_weights(concepts, effective_idf)
     hits = [
         scored
-        for scored in (_score_row(row, want_situation, want_topics, min_score) for row in candidates)
+        for scored in (
+            _score_row(
+                row,
+                want_situation,
+                specs,
+                use_idf,
+                total_w,
+                effective_idf,
+                min_score,
+            )
+            for row in rows
+        )
         if scored is not None
     ]
     hits.sort(key=lambda hit: _rank_key(hit, want_situation))

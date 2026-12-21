@@ -125,6 +125,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
             chat=args.chat,
             limit=args.limit,
             include_unapproved=args.include_unapproved,
+            auto_embed=not getattr(args, "no_embed", False),
         )
         items = [
             {
@@ -211,6 +212,33 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reindex(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if getattr(args, "db", "") else _resolve_db(args.dir)
+    if not db_path.exists():
+        raise FileNotFoundError(f"database not found at {db_path}")
+    store = Store(db_path)
+    try:
+        report = store.rebuild_search_indexes(
+            rebuild_fts=not args.no_fts,
+            rebuild_embeddings=not args.no_embeddings,
+            force_embeddings=args.force_embeddings,
+            batch_size=args.batch_size,
+        )
+    finally:
+        store.close()
+    out = {"db_path": str(db_path), **report}
+    if args.json:
+        _print_json(out)
+    else:
+        emb = report["embeddings"]
+        print(
+            f"Reindexed {report['active_episodes']} active episode(s): "
+            f"fts={report['fts_indexed']}, embedded={emb.get('embedded', 0)}, "
+            f"views={emb.get('views_embedded', 0)}, purged={report['purged_embeddings']}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="epilog",
@@ -255,6 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chat", default="")
     p.add_argument("--limit", type=int, default=5)
     p.add_argument("--include-unapproved", action="store_true")
+    p.add_argument("--no-embed", action="store_true", help="Disable automatic query embedding")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_recall)
 
@@ -270,6 +299,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dir", default=DEFAULT_WORKSPACE_DIR)
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("reindex", help="Rebuild FTS5 and multi-view embedding indexes")
+    p.add_argument("--dir", default=DEFAULT_WORKSPACE_DIR)
+    p.add_argument("--db", default="", help="Explicit SQLite database file path")
+    p.add_argument("--no-fts", action="store_true", help="Skip FTS5 rebuild")
+    p.add_argument("--no-embeddings", action="store_true", help="Skip embedding computation")
+    p.add_argument("--force-embeddings", action="store_true", help="Recompute all embeddings")
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_reindex)
 
     return parser
 

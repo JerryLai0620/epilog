@@ -12,14 +12,22 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
 from .config import ACTOR, DB_PATH
 from .episode import Episode, parse_anchors
-from .synonyms import contains, expand_set, expand_terms
+from .query_norm import CJK_FRAMING_STOP, cjk_segments, normalize_query
+from .synonyms import ConceptGroup, contains, expand_concepts, expand_set, expand_terms
+from .vectors import EMBED_MODEL, _conn_data_version, _conn_db_key, invalidate_embedding_cache
 
 _WRITE_LOCK_STATE = threading.local()
+_STORE_CACHE_LOCK = threading.RLock()
+_STORE_WRITE_GEN: dict[str, int] = {}
+_STORE_CONN_DV: dict[int, int] = {}
+_SUPERSEDED_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+_IDF_CACHE: dict[str, tuple[int, int, dict[str, int]]] = {}
 
 
 SCHEMA = """
@@ -263,6 +271,19 @@ CREATE TABLE IF NOT EXISTS episode_embeddings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS episode_view_embeddings (
+    episode_id TEXT NOT NULL,
+    view TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    text_hash TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (episode_id, view, model)
+);
+CREATE INDEX IF NOT EXISTS idx_episode_view_embeddings_model_view
+    ON episode_view_embeddings(model, view);
+
 CREATE TABLE IF NOT EXISTS episode_forget_events (
     id TEXT PRIMARY KEY,
     episode_id TEXT NOT NULL,
@@ -344,7 +365,7 @@ _FTS_STOP: frozenset[str] = frozenset({
 
 
 def _fts_tokens(text: str) -> list[str]:
-    """Tokenise mixed CJK and Latin/numeric text for SQLite FTS5 unicode61."""
+    """Tokenise mixed CJK and Latin/numeric text with grammatical particle boundaries."""
     low = str(text or "").lower()
     if not low.strip():
         return []
@@ -354,7 +375,7 @@ def _fts_tokens(text: str) -> list[str]:
             continue
         if len(word) >= 2 or word.isdigit():
             tokens.append(word)
-    for run in _CJK_RUN_RE.findall(low):
+    for run in cjk_segments(low, keep_boundaries=True):
         if len(run) == 1:
             if run not in _FTS_STOP:
                 tokens.append(run)
@@ -370,8 +391,20 @@ def _fts_segment(text: str) -> str:
     return " ".join(_fts_tokens(text))
 
 
+def _effective_query_tokens(query: str) -> list[str]:
+    """Extract query tokens after closed-grammar recall de-framing."""
+    norm = normalize_query(query)
+    if norm.has_deframed_core:
+        core_toks = [t for t in _fts_tokens(norm.core) if t not in CJK_FRAMING_STOP]
+        if core_toks:
+            return core_toks
+    raw_toks = _fts_tokens(query)
+    non_framing = [t for t in raw_toks if t not in CJK_FRAMING_STOP]
+    return non_framing if non_framing else raw_toks
+
+
 def _fts_query_expr(query: str) -> tuple[str, set[str]]:
-    base = set(_fts_tokens(query))
+    base = set(_effective_query_tokens(query))
     if not base:
         return "", set()
     expanded_raw = expand_set(base)
@@ -392,6 +425,47 @@ def _fts_query_expr(query: str) -> tuple[str, set[str]]:
         return "", set()
     expr = " OR ".join(f'"{tok}"' for tok in safe_terms)
     return expr, set(safe_terms)
+
+
+@lru_cache(maxsize=4096)
+def _cached_doc_tokens(
+    title: str,
+    summary: str,
+    body: str,
+    tags: str,
+    anchors_joined: str,
+) -> tuple[frozenset[str], frozenset[str]]:
+    anchor_toks = frozenset(_fts_tokens(anchors_joined)) if anchors_joined else frozenset()
+    body_toks = frozenset(_fts_tokens(" ".join((title, summary, body, tags)))) | anchor_toks
+    return body_toks, anchor_toks
+
+
+def _bump_store_cache_gen(conn: Any) -> int:
+    db_key = _conn_db_key(conn)
+    with _STORE_CACHE_LOCK:
+        gen = _STORE_WRITE_GEN.get(db_key, 0) + 1
+        _STORE_WRITE_GEN[db_key] = gen
+        _SUPERSEDED_CACHE.pop(db_key, None)
+        _IDF_CACHE.pop(db_key, None)
+        return gen
+
+
+def _current_store_cache_gen(conn: Any) -> tuple[str, int]:
+    db_key = _conn_db_key(conn)
+    dv = _conn_data_version(conn)
+    cid = id(conn)
+    with _STORE_CACHE_LOCK:
+        prev_dv = _STORE_CONN_DV.get(cid)
+        if prev_dv is not None and prev_dv != dv:
+            gen = _STORE_WRITE_GEN.get(db_key, 0) + 1
+            _STORE_WRITE_GEN[db_key] = gen
+            _SUPERSEDED_CACHE.pop(db_key, None)
+            _IDF_CACHE.pop(db_key, None)
+        _STORE_CONN_DV[cid] = dv
+        if len(_STORE_CONN_DV) > 256:
+            _STORE_CONN_DV.clear()
+            _STORE_CONN_DV[cid] = dv
+        return db_key, _STORE_WRITE_GEN.get(db_key, 0)
 
 
 def episode_readable(row: dict, review: str = "", superseded_by: str = "") -> bool:
@@ -572,6 +646,7 @@ class Store:
         ).fetchall()
         for row in missing:
             self._index_episode_fts(dict(row))
+        _bump_store_cache_gen(self.conn)
         return len(missing)
 
     def _migrate_columns(self, table: str, wanted: dict[str, str]) -> None:
@@ -688,6 +763,7 @@ class Store:
                 (episode_id, str(reason or ""), created_by, self.now_iso()),
             )
             self._remove_episode_fts(episode_id)
+            _bump_store_cache_gen(self.conn)
             return True
         except sqlite3.IntegrityError:
             return False
@@ -750,6 +826,7 @@ class Store:
             (event_id, episode_id, due_at, reason, review_id, created),
         )
         self._remove_episode_fts(episode_id)
+        _bump_store_cache_gen(self.conn)
         return self.latest_forget_events([episode_id])[episode_id]
 
     def cancel_forget(self, episode_id: str, *, reason: str = "", review_id: str = "") -> bool:
@@ -770,6 +847,7 @@ class Store:
             ep = self.get_episode(episode_id, include_forgotten=True)
             if ep:
                 self._index_episode_fts(ep)
+        _bump_store_cache_gen(self.conn)
         return True
 
     def apply_due_forgets(self, now_iso: str | None = None) -> int:
@@ -823,6 +901,7 @@ class Store:
             (event_id, episode_id, reason, review_id, created),
         )
         self._remove_episode_fts(episode_id)
+        _bump_store_cache_gen(self.conn)
         self.append_control(
             "system",
             "forget_episode",
@@ -878,6 +957,7 @@ class Store:
                 tuple(row[c] for c in columns) + (self.now_iso(),),
             )
             self._index_episode_fts(row)
+            _bump_store_cache_gen(self.conn)
             return True
         except sqlite3.IntegrityError:
             return False
@@ -1457,19 +1537,129 @@ class Store:
         forgotten = self.forgotten_map([str(r["id"]) for r in items])
         return [self.redact_episode(r, forgotten.get(str(r["id"]))) for r in items]
 
+    def _all_superseded_map(self) -> dict[str, str]:
+        db_key, gen = _current_store_cache_gen(self.conn)
+        with _STORE_CACHE_LOCK:
+            cached = _SUPERSEDED_CACHE.get(db_key)
+            if cached is not None and cached[0] == gen:
+                return cached[1]
+        rows = self.conn.execute(
+            "SELECT id, json_extract(reconciliation_log,'$.supersedes') AS supersedes"
+            " FROM episodes WHERE json_valid(reconciliation_log)"
+            " AND json_extract(reconciliation_log,'$.supersedes') IS NOT NULL"
+            " ORDER BY ts ASC, rowid ASC"
+        ).fetchall()
+        mapping = {str(r["supersedes"]): str(r["id"]) for r in rows if r["supersedes"]}
+        with _STORE_CACHE_LOCK:
+            if len(_SUPERSEDED_CACHE) >= 32:
+                _SUPERSEDED_CACHE.clear()
+            _SUPERSEDED_CACHE[db_key] = (gen, mapping)
+        return mapping
+
     def superseded_map(self, episode_ids: Iterable[str]) -> dict[str, str]:
         ids = [str(i) for i in episode_ids if i]
         if not ids:
             return {}
-        marks = ",".join("?" for _ in ids)
-        rows = self.conn.execute(
-            "SELECT id, json_extract(reconciliation_log,'$.supersedes') AS supersedes"
-            " FROM episodes WHERE json_valid(reconciliation_log)"
-            f" AND json_extract(reconciliation_log,'$.supersedes') IN ({marks})"
-            " ORDER BY ts ASC",
-            ids,
-        ).fetchall()
-        return {str(r["supersedes"]): str(r["id"]) for r in rows}
+        full_map = self._all_superseded_map()
+        return {eid: full_map[eid] for eid in ids if eid in full_map}
+
+    def corpus_idf_stats(self) -> tuple[int, dict[str, int]]:
+        """Return cached ``(total_fts_docs, {token: doc_freq})`` via ``fts5vocab``."""
+        if not getattr(self, "_fts_enabled", False):
+            return 0, {}
+        db_key, gen = _current_store_cache_gen(self.conn)
+        with _STORE_CACHE_LOCK:
+            cached = _IDF_CACHE.get(db_key)
+            if cached is not None and cached[0] == gen:
+                return cached[1], cached[2]
+        try:
+            n_row = self.conn.execute("SELECT COUNT(*) FROM episodes_fts").fetchone()
+            total_docs = int(n_row[0] or 0) if n_row is not None else 0
+            if total_docs == 0:
+                df_map: dict[str, int] = {}
+            else:
+                self.conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS temp.ep_fts_vocab"
+                    " USING fts5vocab(main, 'episodes_fts', 'row')"
+                )
+                df_map = {
+                    str(row[0]): int(row[1])
+                    for row in self.conn.execute(
+                        "SELECT term, doc FROM temp.ep_fts_vocab"
+                    ).fetchall()
+                }
+        except sqlite3.OperationalError:
+            return 0, {}
+        with _STORE_CACHE_LOCK:
+            if len(_IDF_CACHE) >= 32:
+                _IDF_CACHE.clear()
+            _IDF_CACHE[db_key] = (gen, total_docs, df_map)
+        return total_docs, df_map
+
+    def rebuild_search_indexes(
+        self,
+        *,
+        rebuild_fts: bool = True,
+        rebuild_embeddings: bool = True,
+        force_embeddings: bool = False,
+        model_name: str = EMBED_MODEL,
+        batch_size: int = 16,
+    ) -> dict[str, Any]:
+        """Losslessly rebuild FTS5 and multi-view embeddings from ``episodes``."""
+        from .local_embed import embed_missing
+
+        with self.write_lock():
+            fts_count = self.sync_episodes_fts(rebuild=True) if rebuild_fts else 0
+            purged_legacy = 0
+            purged_views = 0
+            cur_leg = self.conn.execute(
+                f"DELETE FROM episode_embeddings WHERE episode_id NOT IN ("
+                f" SELECT id FROM episodes WHERE {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
+                f")"
+            )
+            purged_legacy = int(cur_leg.rowcount or 0)
+            try:
+                cur_view = self.conn.execute(
+                    f"DELETE FROM episode_view_embeddings WHERE episode_id NOT IN ("
+                    f" SELECT id FROM episodes WHERE {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
+                    f")"
+                )
+                purged_views = int(cur_view.rowcount or 0)
+            except sqlite3.OperationalError:
+                pass
+
+            active_rows = [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT id, title, narrative_summary, body, tags, anchors FROM episodes"
+                    f" WHERE {NOT_RETRACTED} AND {NOT_FORGOTTEN} ORDER BY ts ASC"
+                ).fetchall()
+            ]
+            embed_report: dict[str, Any] = {
+                "embedded": 0,
+                "views_embedded": 0,
+                "skipped": 0,
+                "unavailable": False,
+            }
+            if rebuild_embeddings:
+                embed_report = embed_missing(
+                    self.conn,
+                    active_rows,
+                    model_name=model_name,
+                    force=force_embeddings,
+                    batch_size=batch_size,
+                )
+            _bump_store_cache_gen(self.conn)
+            invalidate_embedding_cache(self.conn)
+            if self.conn.in_transaction:
+                self.conn.commit()
+        return {
+            "ok": True,
+            "active_episodes": len(active_rows),
+            "fts_indexed": fts_count,
+            "purged_embeddings": purged_legacy + purged_views,
+            "embeddings": embed_report,
+        }
 
     def search_episodes(
         self, query: str, limit: int = 20, *, expand: bool = False, max_extra: int = 3
@@ -1588,14 +1778,15 @@ class Store:
         if not match_expr or not query_tokens:
             return []
         cap = max(1, min(int(limit or 40), 200))
-        prefetch = min(max(cap * 3, 40), 500)
+        prefetch = min(max(cap * 3, 48), 500)
         scope_sql = " AND (e.chat = ? OR e.chat = '')" if chat else ""
-        params: tuple[Any, ...] = (match_expr, chat, prefetch) if chat else (match_expr, prefetch)
-        # episodes_fts is kept in strict sync with retractions and forget events
-        # (both on startup via sync_episodes_fts() and on every mutation), so no
-        # correlated NOT_FORGOTTEN / NOT_RETRACTED subquery is needed here.
-        try:
-            rows = self.conn.execute(
+
+        total_docs, df_map = self.corpus_idf_stats()
+        use_idf = total_docs >= 20 and bool(df_map)
+
+        def _fetch_fts(expr: str, row_cap: int) -> list[sqlite3.Row]:
+            q_params: tuple[Any, ...] = (expr, chat, row_cap) if chat else (expr, row_cap)
+            return self.conn.execute(
                 "SELECT f.episode_id AS id, e.kind, e.title, e.narrative_summary,"
                 " e.body, e.tags, e.anchors,"
                 " -bm25(episodes_fts, 0.0, 3.0, 2.0, 1.0, 2.0, 3.5) AS bm25_score"
@@ -1604,17 +1795,67 @@ class Store:
                 " WHERE episodes_fts MATCH ?"
                 + scope_sql
                 + " ORDER BY bm25_score DESC, f.episode_id ASC LIMIT ?",
-                params,
+                q_params,
             ).fetchall()
+
+        try:
+            merged_rows: dict[str, dict[str, Any]] = {}
+            if use_idf:
+                ubiq_cap = max(3, int(0.35 * total_docs))
+                specific_terms = sorted(
+                    tok
+                    for tok in query_tokens
+                    if 0 < df_map.get(tok, 0) <= ubiq_cap
+                )
+                if specific_terms and len(specific_terms) < len(query_tokens):
+                    spec_expr = " OR ".join(f'"{tok}"' for tok in specific_terms)
+                    for r in _fetch_fts(spec_expr, min(max(cap * 2, 48), 300)):
+                        d = dict(r)
+                        merged_rows[str(d["id"])] = d
+            for r in _fetch_fts(match_expr, prefetch):
+                d = dict(r)
+                eid = str(d["id"])
+                prior = merged_rows.get(eid)
+                if prior is None or float(d.get("bm25_score") or 0.0) > float(prior.get("bm25_score") or 0.0):
+                    merged_rows[eid] = d
         except sqlite3.OperationalError:
             return []
-        if not rows:
+        if not merged_rows:
             return []
-        items = [dict(r) for r in rows]
+
+        items = list(merged_rows.values())
         ids = [str(r["id"]) for r in items]
         reviews = self.latest_reviews(ids)
         superseded = self.superseded_map(ids)
-        out: list[tuple[str, float]] = []
+
+        import math
+
+        base_q_tokens = _effective_query_tokens(query)
+        concepts = expand_concepts(base_q_tokens)
+        concept_fts_sets: list[tuple[ConceptGroup, frozenset[str], float]] = []
+        total_c_weight = 0.0
+        for cg in concepts:
+            sub_toks: set[str] = set()
+            for term in cg.terms:
+                sub = _fts_tokens(term)
+                if sub:
+                    sub_toks.update(sub)
+                elif term not in _FTS_STOP:
+                    sub_toks.add(term)
+            if not sub_toks:
+                continue
+            if use_idf:
+                c_df = min(total_docs, sum(df_map.get(t, 0) for t in sub_toks))
+                w = max(0.15, math.log(1.0 + (total_docs - c_df + 0.5) / (c_df + 0.5)))
+            else:
+                w = 1.0
+            total_c_weight += w
+            concept_fts_sets.append((cg, frozenset(sub_toks), w))
+
+        ubiq_threshold = max(3, int(0.35 * total_docs)) if use_idf else 10**9
+        rare_threshold = max(2, int(0.12 * total_docs)) if use_idf else 0
+
+        scored_items: list[tuple[float, str]] = []
         for item in items:
             eid = str(item["id"])
             decision = str((reviews.get(eid) or {}).get("decision") or "")
@@ -1626,31 +1867,56 @@ class Store:
                 and str(item.get("kind") or "") not in self.pinned_kinds
             ):
                 continue
-            anchor_list = parse_anchors(item.get("anchors"))
-            anchor_tokens = set(_fts_tokens(" ".join(anchor_list)))
-            doc_tokens = (
-                set(
-                    _fts_tokens(
-                        " ".join(
-                            str(item.get(k) or "")
-                            for k in ("title", "narrative_summary", "body", "tags")
-                        )
-                    )
-                )
-                | anchor_tokens
+            anchors_joined = " ".join(parse_anchors(item.get("anchors")))
+            doc_tokens, anchor_tokens = _cached_doc_tokens(
+                str(item.get("title") or ""),
+                str(item.get("narrative_summary") or ""),
+                str(item.get("body") or ""),
+                str(item.get("tags") or ""),
+                anchors_joined,
             )
             overlap = query_tokens & doc_tokens
+            if not overlap:
+                continue
+
+            hit_concepts = 0
+            hit_weight = 0.0
+            has_orig_ascii = False
+            has_rare_hit = False
+            for cg, c_toks, w in concept_fts_sets:
+                c_ov = c_toks & doc_tokens
+                if not c_ov:
+                    continue
+                hit_concepts += 1
+                hit_weight += w
+                if cg.has_original_ascii and any(
+                    tok.isascii() and len(tok) >= 2 and df_map.get(tok, 0) <= ubiq_threshold
+                    for tok in (cg.original_terms & doc_tokens)
+                ):
+                    has_orig_ascii = True
+                if use_idf and any(0 < df_map.get(tok, 0) <= rare_threshold for tok in c_ov):
+                    has_rare_hit = True
+
             strong = (
                 bool(overlap & anchor_tokens)
-                or any(tok.isascii() and len(tok) >= 2 for tok in overlap)
-                or len(overlap) >= 2
+                or has_orig_ascii
+                or has_rare_hit
+                or hit_concepts >= 2
+                or (not use_idf and any(tok.isascii() and len(tok) >= 2 for tok in overlap))
             )
             if not strong:
                 continue
-            out.append((eid, round(max(0.0001, float(item.get("bm25_score") or 0.0)), 4)))
-            if len(out) >= cap:
-                break
-        return out
+
+            raw_bm25 = max(0.0001, float(item.get("bm25_score") or 0.0))
+            if use_idf and total_c_weight > 0.0:
+                idf_cov = hit_weight / total_c_weight
+                adj_bm25 = raw_bm25 * (0.25 + 0.75 * idf_cov)
+            else:
+                adj_bm25 = raw_bm25
+            scored_items.append((round(adj_bm25, 4), eid))
+
+        scored_items.sort(key=lambda pair: (-pair[0], pair[1]))
+        return [(eid, score) for score, eid in scored_items[:cap]]
 
     def recall_candidates(
         self,
@@ -1709,16 +1975,8 @@ class Store:
             ):
                 reviews.setdefault(str(review["episode_id"]), review["decision"])
 
-        superseded: dict[str, str] = {}
-        for link in self.conn.execute(
-            "SELECT id, json_extract(reconciliation_log,'$.supersedes') AS target"
-            " FROM episodes WHERE json_valid(reconciliation_log)"
-            " AND json_extract(reconciliation_log,'$.supersedes') IS NOT NULL"
-            " ORDER BY ts DESC, rowid DESC"
-        ):
-            target = link["target"]
-            if target in wanted:
-                superseded.setdefault(str(target), str(link["id"]))
+        all_superseded = self._all_superseded_map()
+        superseded = {eid: all_superseded[eid] for eid in wanted if eid in all_superseded}
 
         out: list[dict] = []
         for row in merged:

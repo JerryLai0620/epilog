@@ -238,9 +238,9 @@ def detect_domain(
     elif raw_sit in ("閒聊", "收線") or norm_sit == "收線":
         casual_hits += 2
 
-    if tech_hits > casual_hits and tech_hits >= 1:
+    if tech_hits > casual_hits and tech_hits >= 2:
         return "tech"
-    if casual_hits > tech_hits and casual_hits >= 1:
+    if casual_hits > tech_hits and casual_hits >= 2:
         return "casual"
     return "neutral"
 

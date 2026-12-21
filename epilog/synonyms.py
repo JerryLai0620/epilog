@@ -1,6 +1,7 @@
 """Query-side lexical synonym expansion (never mutates stored Episodes)."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 from typing import Iterable
 
@@ -28,7 +29,70 @@ SYNONYMS: tuple[tuple[str, ...], ...] = (
 )
 
 _LOOKUP = {term.lower(): group for group in SYNONYMS for term in group}
+_GROUP_INDEX = {
+    term.lower(): idx for idx, group in enumerate(SYNONYMS) for term in group
+}
 _ASCII_TERM = re.compile(r"^[a-z0-9_]+$")
+
+
+@dataclass(frozen=True)
+class ConceptGroup:
+    """One deduplicated query concept preventing synonym fan-out double counting."""
+
+    key: str
+    representative: str
+    terms: frozenset[str]
+    original_terms: frozenset[str]
+    has_original_ascii: bool
+
+
+def expand_concepts(terms: Iterable[str]) -> tuple[ConceptGroup, ...]:
+    """Group query terms into deduplicated concept units.
+
+    All synonyms belonging to the same ``SYNONYMS`` group collapse into a single
+    concept unit, and ``has_original_ascii`` is True only when the caller's
+    unexpanded input contained an ASCII term (len >= 3), never from synthetic
+    English aliases added during expansion.
+    """
+    ordered_keys: list[str] = []
+    orig_by_key: dict[str, list[str]] = {}
+    all_by_key: dict[str, set[str]] = {}
+
+    for raw in terms:
+        clean = str(raw or "").strip().lower()
+        if not clean:
+            continue
+        g_idx = _GROUP_INDEX.get(clean)
+        if g_idx is not None:
+            ckey = f"syn:{g_idx}"
+            expanded = {item.lower() for item in SYNONYMS[g_idx]}
+            expanded.add(clean)
+        else:
+            ckey = f"tok:{clean}"
+            expanded = {clean}
+        if ckey not in orig_by_key:
+            ordered_keys.append(ckey)
+            orig_by_key[ckey] = []
+            all_by_key[ckey] = set()
+        if clean not in orig_by_key[ckey]:
+            orig_by_key[ckey].append(clean)
+        all_by_key[ckey].update(expanded)
+
+    out: list[ConceptGroup] = []
+    for ckey in ordered_keys:
+        orig_list = orig_by_key[ckey]
+        orig_set = frozenset(orig_list)
+        has_ascii = any(len(tok) >= 3 and tok.isascii() for tok in orig_list)
+        out.append(
+            ConceptGroup(
+                key=ckey,
+                representative=orig_list[0],
+                terms=frozenset(all_by_key[ckey]),
+                original_terms=orig_set,
+                has_original_ascii=has_ascii,
+            )
+        )
+    return tuple(out)
 
 
 def contains(haystack: str, term: str) -> bool:

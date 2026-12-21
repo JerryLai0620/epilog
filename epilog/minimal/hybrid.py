@@ -6,8 +6,11 @@ from datetime import datetime
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import links as link_layer
+from .. import query_embed
+from ..query_norm import normalize_query
 from ..scoring import ScoringConfig, detect_domain
 from ..vectors import (
+    EMBED_DIM,
     HAS_NUMPY,
     CenteredVectors,
     center_corpus,
@@ -23,6 +26,7 @@ from .recall import (
     FTS_TOP_K,
     LINK_TOP_K,
     SEMANTIC_FLOOR,
+    SEMANTIC_TOP_K,
     _fts_hits,
     _fuse_and_rank,
     _link_hits,
@@ -33,9 +37,12 @@ from .recall import (
     situation_of,
 )
 
-FTS_PREFETCH = 40
-SEMANTIC_PREFETCH = 40
+FTS_PREFETCH = 48
+SEMANTIC_PREFETCH = 48
 LINK_SEEDS = 3
+SMALL_CORPUS_MIN_VECTORS = 30
+ADAPTIVE_Z_THRESHOLD = 1.8
+ADAPTIVE_MIN_FLOOR = 0.15
 
 
 def prepare_vectors(store: Any) -> tuple[Mapping[str, list[float]], list[float]]:
@@ -202,6 +209,58 @@ def _semantic_from_prefetched(
     return _semantic_hits(pool, vectors, projected, floor=semantic_floor, k=semantic_k)
 
 
+def _resolve_raw_queries(
+    text: str,
+    query_vec: Sequence[float] | None,
+    query_vecs: Sequence[Sequence[float]] | None,
+    *,
+    auto_embed: bool,
+    has_corpus: bool,
+) -> list[Sequence[float]]:
+    if query_vecs is not None:
+        return [q for q in query_vecs if q]
+    if query_vec is not None:
+        out: list[Sequence[float]] = [query_vec]
+        if auto_embed and has_corpus and len(query_vec) == EMBED_DIM:
+            norm = normalize_query(text)
+            if norm.has_deframed_core and query_embed.available():
+                core_v = query_embed.query_vector(norm.core)
+                if core_v and len(core_v) == EMBED_DIM:
+                    out.append(core_v)
+        return out
+    if auto_embed and has_corpus:
+        return query_embed.query_vectors(text)
+    return []
+
+
+def _filter_adaptive_semantic(
+    candidates: Sequence[tuple[str, float]],
+    *,
+    corroborated_ids: set[str],
+    has_any_lexical_or_fts: bool,
+    corroborated_floor: float,
+    solo_floor: float,
+    pure_semantic_floor: float,
+    k: int,
+) -> list[tuple[str, float]]:
+    if k <= 0 or not candidates:
+        return []
+    out: list[tuple[str, float]] = []
+    for eid, score in candidates:
+        if eid in corroborated_ids:
+            if score >= corroborated_floor:
+                out.append((eid, score))
+        elif has_any_lexical_or_fts:
+            if score >= solo_floor:
+                out.append((eid, score))
+        else:
+            if score >= pure_semantic_floor:
+                out.append((eid, score))
+        if len(out) >= k:
+            break
+    return out
+
+
 def hybrid_recall(
     store: Any,
     query: str,
@@ -210,13 +269,15 @@ def hybrid_recall(
     limit: int = 4,
     window: int = 200,
     query_vec: Sequence[float] | None = None,
+    query_vecs: Sequence[Sequence[float]] | None = None,
+    auto_embed: bool = True,
     corpus: tuple[Mapping[str, Sequence[float]], Sequence[float]] | None = None,
     extra_rows: Iterable[Mapping[str, Any]] = (),
     fts_hits: Sequence[tuple[str, float]] | None = None,
     fts_k: int = FTS_TOP_K,
     fts_prefetch: int = FTS_PREFETCH,
     semantic_floor: float = SEMANTIC_FLOOR,
-    semantic_k: int = 8,
+    semantic_k: int = SEMANTIC_TOP_K,
     semantic_prefetch: int = SEMANTIC_PREFETCH,
     link_scores: Mapping[str, float] | None = None,
     rrf_k: int = 60,
@@ -227,7 +288,7 @@ def hybrid_recall(
     scoring: ScoringConfig | None = None,
     cutoff: float | None = None,
 ) -> list[Evidence]:
-    """Parallel FTS5 + Dense Vector recall, 1-hop link expansion, and bounded decay."""
+    """Parallel FTS5 + Multi-View Vector recall, 1-hop link expansion, and bounded decay."""
     text = str(query or "")
     fts_lane = (
         list(fts_hits)
@@ -242,12 +303,54 @@ def hybrid_recall(
     )
 
     vectors: Mapping[str, Sequence[float]] = {}
+    mean: Sequence[float] = ()
+    if query_vec is not None or query_vecs is not None or auto_embed:
+        vectors, mean = corpus if corpus is not None else prepare_vectors(store)
+
+    raw_qvecs = _resolve_raw_queries(
+        text,
+        query_vec,
+        query_vecs,
+        auto_embed=auto_embed,
+        has_corpus=bool(vectors),
+    )
+
     projected: list[float] | None = None
     prefetched: list[tuple[str, float]] = []
-    if query_vec is not None:
-        vectors, mean = corpus if corpus is not None else prepare_vectors(store)
-        if vectors:
-            projected = center_query(query_vec, mean)
+    use_adaptive = False
+    corroborated_floor = float(semantic_floor)
+    solo_floor = float(semantic_floor)
+    pure_semantic_floor = float(semantic_floor)
+    has_semantic_query = False
+
+    if raw_qvecs and vectors:
+        if isinstance(vectors, CenteredVectors):
+            has_semantic_query = True
+            corpus_n = len(vectors)
+            # Small-corpus protection: < 30 vectors strictly uses pure absolute floor.
+            use_adaptive = (
+                corpus_n >= SMALL_CORPUS_MIN_VECTORS
+                and abs(float(semantic_floor) - SEMANTIC_FLOOR) < 1e-6
+            )
+            fetch_floor = ADAPTIVE_MIN_FLOOR if use_adaptive else float(semantic_floor)
+            prefetched, sem_mu, sem_sd = vectors.score_raw_queries(
+                raw_qvecs,
+                mean,
+                floor=fetch_floor,
+                k=semantic_prefetch,
+            )
+            if use_adaptive:
+                corroborated_floor = max(
+                    ADAPTIVE_MIN_FLOOR, sem_mu + ADAPTIVE_Z_THRESHOLD * sem_sd
+                )
+                solo_floor = max(float(semantic_floor), sem_mu + 2.2 * sem_sd)
+                pure_semantic_floor = max(0.22, sem_mu + 2.4 * sem_sd)
+                prefetched = [
+                    (eid, sc) for eid, sc in prefetched if sc >= corroborated_floor
+                ]
+        else:
+            projected = center_query(raw_qvecs[0], mean)
+            has_semantic_query = True
             prefetched = semantic_ids(
                 vectors, projected, floor=semantic_floor, k=semantic_prefetch
             )
@@ -271,17 +374,32 @@ def hybrid_recall(
     if extra_list:
         pool.extend(extra_list)
 
-    if not fts_lane and projected is None:
-        return recall(
-            pool,
-            text,
-            limit=limit,
-            link_scores=link_scores,
-            rrf_k=rrf_k,
-            now=now,
+    idf_fn = getattr(store, "corpus_idf_stats", None)
+    idf_stats = idf_fn() if callable(idf_fn) else None
+
+    if not fts_lane and not has_semantic_query:
+        cfg_lex = scoring or ScoringConfig(
             decay_half_life_days=decay_half_life_days,
             decay_floor=decay_floor,
-            scoring=scoring,
+            rrf_k=rrf_k,
+        )
+        by_id_lex = {str(row.get("id") or ""): row for row in pool}
+        want_sit_lex = situation_of(text)
+        q_dom_lex = detect_domain(text, situation_class=want_sit_lex)
+        lex_only = lexical_hits(pool, text, idf_stats=idf_stats)
+        links_only = _link_hits(pool, link_scores or {}, k=LINK_TOP_K)
+        return _fuse_and_rank(
+            pool,
+            by_id_lex,
+            want_situation=want_sit_lex,
+            query_domain=q_dom_lex,
+            lexical=lex_only,
+            fts=[],
+            semantic=[],
+            links=links_only,
+            limit=limit,
+            now=now,
+            cfg=cfg_lex,
             cutoff=cutoff,
         )
 
@@ -295,19 +413,47 @@ def hybrid_recall(
     query_domain = detect_domain(text, situation_class=want_situation)
 
     # Single-pass lane computation (reused across seed selection and final ranking).
-    lexical = lexical_hits(pool, text)
+    lexical = lexical_hits(pool, text, idf_stats=idf_stats)
     fts = _fts_hits(pool, fts_lane, k=fts_k)
-    active_vectors = vectors if projected is not None else None
-    semantic = _semantic_from_prefetched(
-        pool,
-        by_id,
-        prefetched,
-        vectors=active_vectors,
-        projected=projected,
-        semantic_floor=semantic_floor,
-        semantic_k=semantic_k,
-        semantic_prefetch=semantic_prefetch,
-    )
+
+    def _compute_semantic(cur_pool: list[dict], cur_by_id: dict[str, dict], cur_lex: list, cur_fts: list) -> list[tuple[str, float]]:
+        if semantic_k <= 0 or not has_semantic_query or not vectors:
+            return []
+        if isinstance(vectors, CenteredVectors):
+            in_pool = [(eid, sc) for eid, sc in prefetched if eid in cur_by_id]
+            if len(in_pool) < semantic_k and len(prefetched) >= semantic_prefetch:
+                fetch_fl = corroborated_floor if use_adaptive else float(semantic_floor)
+                in_pool, _, _ = vectors.score_raw_queries(
+                    raw_qvecs,
+                    mean,
+                    floor=fetch_fl,
+                    k=semantic_prefetch,
+                    subset_ids=cur_by_id.keys(),
+                )
+            if not use_adaptive:
+                return in_pool[:semantic_k]
+            corroborated = {h[0].episode_id for h in cur_lex} | {eid for eid, _ in cur_fts}
+            return _filter_adaptive_semantic(
+                in_pool,
+                corroborated_ids=corroborated,
+                has_any_lexical_or_fts=bool(corroborated),
+                corroborated_floor=corroborated_floor,
+                solo_floor=solo_floor,
+                pure_semantic_floor=pure_semantic_floor,
+                k=semantic_k,
+            )
+        return _semantic_from_prefetched(
+            cur_pool,
+            cur_by_id,
+            prefetched,
+            vectors=vectors if projected is not None else None,
+            projected=projected,
+            semantic_floor=semantic_floor,
+            semantic_k=semantic_k,
+            semantic_prefetch=semantic_prefetch,
+        )
+
+    semantic = _compute_semantic(pool, by_id, lexical, fts)
 
     if link_scores is None:
         first_pass = _fuse_and_rank(
@@ -348,22 +494,12 @@ def hybrid_recall(
             pool = new_pool
             by_id = {str(row.get("id") or ""): row for row in pool}
             if added_rows:
-                # Only score newly added link-expanded rows lexically, then merge.
-                extra_lex = lexical_hits(added_rows, text)
+                extra_lex = lexical_hits(added_rows, text, idf_stats=idf_stats)
                 if extra_lex:
                     lexical = lexical + extra_lex
                     lexical.sort(key=lambda hit: _rank_key(hit, want_situation))
                 fts = _fts_hits(pool, fts_lane, k=fts_k)
-                semantic = _semantic_from_prefetched(
-                    pool,
-                    by_id,
-                    prefetched,
-                    vectors=active_vectors,
-                    projected=projected,
-                    semantic_floor=semantic_floor,
-                    semantic_k=semantic_k,
-                    semantic_prefetch=semantic_prefetch,
-                )
+                semantic = _compute_semantic(pool, by_id, lexical, fts)
 
     links = _link_hits(pool, link_scores or {}, k=LINK_TOP_K)
     return _fuse_and_rank(
