@@ -43,11 +43,11 @@ VALID_DECAY_TIERS: frozenset[str] = frozenset({"protected", "durable", "ephemera
 #   a strong stylistic residual (~0.50-0.62 even across unrelated topics).
 # - Using an online persisted in-distribution turn mean (falling back to episode corpus_mean
 #   when < 30 turns have been observed):
-#   same-topic median ~ +0.16..+0.30, unrelated 2-turn topic shift pair_max <= +0.04..+0.15
-#   -> calibrated 2-turn shift gate = 0.15.
+#   same-topic median ~ +0.16..+0.30, unrelated 2-turn topic shift pair_max <= +0.043
+#   -> calibrated 2-turn shift gate = 0.08 (0/5 false splits, 5/5 true splits on 5+5 eval).
 # - Mean-centered summary-to-summary cosine: different-event p90 ~ +0.415,
 #   same-event continuation median ~ +0.48 -> calibrated hot-merge gate = 0.45.
-DEFAULT_SHIFT_THRESHOLD = 0.15
+DEFAULT_SHIFT_THRESHOLD = 0.08
 DEFAULT_MERGE_THRESHOLD = 0.45
 _TURN_MEAN_KV_PREFIX = "session_buffer:turn_mean:"
 
