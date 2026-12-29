@@ -53,18 +53,35 @@ def iso(dt: datetime | None = None) -> str:
     return (dt or now()).isoformat(timespec="seconds")
 
 
-def parse_ts(value: object) -> datetime:
-    """Parse an ISO timestamp; missing or malformed sorts as oldest."""
+def parse_ts_strict(value: object) -> datetime | None:
+    """Parse an ISO timestamp into a timezone-aware datetime, or None if invalid."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=TZ)
     text = str(value or "").strip()
     if not text:
-        return datetime.min.replace(tzinfo=timezone.utc)
+        return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
-        return datetime.min.replace(tzinfo=timezone.utc)
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=TZ)
     return parsed
+
+
+def normalize_ts(value: object) -> str:
+    """Normalise an optional timestamp to a timezone-aware ISO string."""
+    parsed = parse_ts_strict(value)
+    if parsed is not None:
+        return parsed.isoformat(timespec="seconds")
+    text = str(value or "").strip()
+    return text if text else iso()
+
+
+def parse_ts(value: object) -> datetime:
+    """Parse an ISO timestamp; missing or malformed sorts as oldest."""
+    parsed = parse_ts_strict(value)
+    return parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc)
 
 
 def nightly(dt: datetime | None = None) -> bool:

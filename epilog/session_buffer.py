@@ -240,6 +240,7 @@ class SessionBuffer:
         embed_fn: EmbedTextsFn | None = None,
         auto_embed: bool = True,
         actor: str = ACTOR,
+        sanitizer: Callable[[str], str] | None = ...,  # type: ignore[assignment]
     ) -> None:
         if not callable(summarizer_fn):
             raise TypeError("summarizer_fn must be callable")
@@ -249,6 +250,7 @@ class SessionBuffer:
         self._embed_fn = embed_fn
         self.auto_embed = bool(auto_embed)
         self.actor = str(actor or ACTOR)
+        self._sanitizer = sanitizer
         self._ensure_tables()
 
     def _ensure_tables(self) -> None:
@@ -468,52 +470,68 @@ class SessionBuffer:
         cfg = self.config
         flushed: list[FlushResult] = []
 
-        buffered = self.pending_turns(clean_chat)
-
-        # 1. Idle Timeout check before appending new turn
-        if buffered and ts_sec is not None:
-            last_sec = _parse_ts_seconds(buffered[-1].ts)
-            if last_sec is not None and (ts_sec - last_sec) > cfg.idle_timeout_seconds:
-                res = self._settle_turns(
-                    clean_chat,
-                    buffered,
-                    reason="idle_timeout",
-                    flushed_at=ts_iso,
-                )
-                if res is not None:
-                    flushed.append(res)
-                buffered = self.pending_turns(clean_chat)
-
-        # Resolve turn embedding using unified passage prefix (aligned with corpus & summaries).
+        # Resolve turn embedding outside any DB lock using unified passage prefix.
         turn_vec: tuple[float, ...] = (
             tuple(float(x) for x in vector)
             if vector is not None
             else self._embed_one(text, symmetric=False)
         )
 
+        # Persist the incoming turn FIRST so summarizer/network failures never drop messages.
+        inserted = self._insert_pending_turn(
+            chat_id=clean_chat,
+            turn_id=str(turn_id or ""),
+            ts_iso=ts_iso,
+            role=str(role or "user"),
+            speaker=str(speaker or ""),
+            content=text,
+            tok_count=tok_count,
+            vec=turn_vec,
+            low_sim_streak=0,
+            metadata=metadata,
+        )
+        new_id = inserted.seq_id
+        if turn_vec:
+            self._update_turn_mean(turn_vec)
+
+        prior = [t for t in self.pending_turns(clean_chat) if t.seq_id < new_id]
+
+        # 1. Idle Timeout check against turns preceding new_id
+        if prior and ts_sec is not None:
+            last_sec = _parse_ts_seconds(prior[-1].ts)
+            if last_sec is not None and (ts_sec - last_sec) > cfg.idle_timeout_seconds:
+                res = self._settle_turns(
+                    clean_chat,
+                    prior,
+                    reason="idle_timeout",
+                    flushed_at=ts_iso,
+                )
+                if res is not None:
+                    flushed.append(res)
+                prior = [t for t in self.pending_turns(clean_chat) if t.seq_id < new_id]
+
         # 2. Capacity Cap check (> max_turns or > max_tokens)
-        if buffered:
-            cur_tokens = sum(t.token_count for t in buffered)
-            exceeds_turns = (len(buffered) + 1) > cfg.max_turns
+        if prior:
+            cur_tokens = sum(t.token_count for t in prior)
+            exceeds_turns = (len(prior) + 1) > cfg.max_turns
             exceeds_tokens = (cur_tokens + tok_count) > cfg.max_tokens
             if exceeds_turns or exceeds_tokens:
                 cap_reason = "max_turns" if exceeds_turns else "max_tokens"
                 res = self._settle_turns(
                     clean_chat,
-                    buffered,
+                    prior,
                     reason=cap_reason,
                     flushed_at=ts_iso,
                 )
                 if res is not None:
                     flushed.append(res)
-                buffered = self.pending_turns(clean_chat)
+                prior = [t for t in self.pending_turns(clean_chat) if t.seq_id < new_id]
 
         # 3. Semantic Shift check (>= 4 anchor turns, compare vs recent 5 on-topic turns, 2-turn streak)
-        streak = 0
-        if len(buffered) >= cfg.min_turns_before_shift and turn_vec:
-            prev_streak = max(0, int(buffered[-1].low_sim_streak))
-            anchor_end = max(0, len(buffered) - prev_streak)
-            anchor_turns = buffered[:anchor_end]
+        if len(prior) >= cfg.min_turns_before_shift and turn_vec:
+            prev_streak = max(0, int(prior[-1].low_sim_streak))
+            anchor_end = max(0, len(prior) - prev_streak)
+            anchor_turns = prior[:anchor_end]
             if len(anchor_turns) >= cfg.min_turns_before_shift:
                 # Exclude recovered single-line interjections (low_sim_streak == -1) from centroid
                 on_topic = [t for t in anchor_turns if t.low_sim_streak == 0 and t.vector]
@@ -529,6 +547,7 @@ class SessionBuffer:
                 if sim is not None:
                     if sim < cfg.shift_threshold:
                         next_streak = prev_streak + 1
+                        self._set_streak_value([new_id], next_streak)
                         if next_streak >= cfg.consecutive_shift_turns:
                             # Confirmed shift: flush pure anchor turns, keep trailing new-topic turns!
                             res = self._settle_turns(
@@ -539,37 +558,20 @@ class SessionBuffer:
                             )
                             if res is not None:
                                 flushed.append(res)
-                            trailing_new = buffered[anchor_end:]
-                            if trailing_new:
-                                self._set_streak_value((t.seq_id for t in trailing_new), 0)
-                            streak = 0
-                            buffered = self.pending_turns(clean_chat)
-                        else:
-                            streak = next_streak
+                            trailing_new = prior[anchor_end:]
+                            self._set_streak_value(
+                                [*(t.seq_id for t in trailing_new), new_id],
+                                0,
+                            )
+                            prior = [t for t in self.pending_turns(clean_chat) if t.seq_id < new_id]
                     else:
                         if prev_streak > 0:
                             # Mark recovered single interjection (-1) so it stays in Episode
                             # transcript without polluting future 5-turn topic centroid.
-                            self._set_streak_value((t.seq_id for t in buffered[anchor_end:]), -1)
-                        streak = 0
+                            self._set_streak_value((t.seq_id for t in prior[anchor_end:]), -1)
 
-        inserted = self._insert_pending_turn(
-            chat_id=clean_chat,
-            turn_id=str(turn_id or ""),
-            ts_iso=ts_iso,
-            role=str(role or "user"),
-            speaker=str(speaker or ""),
-            content=text,
-            tok_count=tok_count,
-            vec=turn_vec,
-            low_sim_streak=streak,
-            metadata=metadata,
-        )
-        if turn_vec:
-            self._update_turn_mean(turn_vec)
-
-        # Single oversized turn (> max_tokens) on an empty buffer flushes immediately.
-        if not buffered and inserted.token_count > cfg.max_tokens:
+        # Single oversized turn (> max_tokens) on an empty prior buffer flushes immediately.
+        if not prior and inserted.token_count > cfg.max_tokens:
             res = self._settle_turns(
                 clean_chat,
                 [inserted],
@@ -799,8 +801,44 @@ class SessionBuffer:
         end_msg = msg_ids[-1] if msg_ids else ""
         seq_ids_to_delete = [t.seq_id for t in turns if t.seq_id]
 
-        stance = Stance(self.store, actor=self.actor)
-        with self.store.write_lock():
+        stance_kwargs: dict[str, Any] = {"actor": self.actor}
+        if self._sanitizer is not ...:
+            stance_kwargs["sanitizer"] = self._sanitizer
+        stance = Stance(self.store, **stance_kwargs)
+
+        # Precompute episode view embeddings OUTSIDE store.write_lock() / transaction()
+        # using the exact sanitized text fields Stance.remember will persist.
+        preview_ep = {
+            "title": stance.sanitize(effective_draft.title),
+            "narrative_summary": stance.sanitize(
+                effective_draft.narrative_summary or effective_draft.title
+            ),
+            "body": stance.sanitize(effective_draft.body),
+            "tags": tuple(effective_draft.tags),
+            "anchors": tuple(
+                cleaned
+                for item in effective_draft.anchors
+                for cleaned in (" ".join(stance.sanitize(str(item)).split()),)
+                if cleaned
+            ),
+        }
+        computed_vecs = self._compute_episode_vectors(preview_ep)  # type: ignore[arg-type]
+
+        with self.store.write_lock(), self.store.transaction():
+            # Concurrency / already-settled guard: verify every target turn is still pending.
+            if seq_ids_to_delete:
+                marks = ",".join("?" for _ in seq_ids_to_delete)
+                live_rows = self.store.conn.execute(
+                    f"SELECT id FROM pending_turns WHERE chat_id = ? AND id IN ({marks})",
+                    (chat_id, *seq_ids_to_delete),
+                ).fetchall()
+                if len(live_rows) != len(seq_ids_to_delete):
+                    return None
+            if merged_from:
+                live_prev = self._load_merge_candidate(chat_id)
+                if live_prev is None or str(live_prev["episode_id"]) != merged_from:
+                    return None
+
             ep = stance.remember(
                 title=effective_draft.title,
                 body=effective_draft.body,
@@ -847,6 +885,9 @@ class SessionBuffer:
                 )
                 delete_embedding(self.store.conn, merged_from)
 
+            if computed_vecs is not None:
+                self._save_episode_vectors(ep, computed_vecs)
+
             if seq_ids_to_delete:
                 marks = ",".join("?" for _ in seq_ids_to_delete)
                 self.store.conn.execute(
@@ -880,12 +921,6 @@ class SessionBuffer:
                     self.store.now_iso(),
                 ),
             )
-
-        # Run ONNX / host embedding OUTSIDE store.write_lock(), then persist blobs under lock.
-        computed_vecs = self._compute_episode_vectors(ep)
-        if computed_vecs is not None:
-            with self.store.write_lock():
-                self._save_episode_vectors(ep, computed_vecs)
 
         return FlushResult(
             chat_id=chat_id,

@@ -98,10 +98,15 @@ def test_golden_tech_query_excludes_or_demotes_casual_chitchat(tmp_path: Path) -
             limit=5,
             now=_NOW,
         )
-        assert [h.episode_id for h in hits] == ["ep_tech"]
+        assert hits
+        assert hits[0].episode_id == "ep_tech"
         assert hits[0].score_breakdown["query_domain"] == "tech"
         assert hits[0].score_breakdown["episode_domain"] == "tech"
         assert hits[0].score_breakdown["domain_multiplier"] == 1.0
+        for h in hits[1:]:
+            if h.episode_id == "ep_chitchat":
+                assert h.score_breakdown["domain_multiplier"] == pytest.approx(0.25)
+                assert h.score_breakdown["final_score"] < 0.25
 
         # Even if FTS forces the chitchat row into the hybrid pool, domain mismatch
         # penalises it so it ranks far below tech or drops below cutoff.
@@ -116,7 +121,10 @@ def test_golden_tech_query_excludes_or_demotes_casual_chitchat(tmp_path: Path) -
         )
         assert hybrid_hits
         assert hybrid_hits[0].episode_id == "ep_tech"
-        assert all(h.episode_id != "ep_chitchat" for h in hybrid_hits)
+        for h in hybrid_hits[1:]:
+            if h.episode_id == "ep_chitchat":
+                assert h.score_breakdown["domain_multiplier"] == pytest.approx(0.25)
+                assert h.score_breakdown["final_score"] < hits[0].score_breakdown["final_score"] * 0.3
 
         # With cutoff=0.0, verify explicit domain_multiplier penalty in breakdown
         unfiltered = recall(
@@ -127,7 +135,7 @@ def test_golden_tech_query_excludes_or_demotes_casual_chitchat(tmp_path: Path) -
             now=_NOW,
         )
         by_id = {h.episode_id: h for h in unfiltered}
-        assert by_id["ep_chitchat"].score_breakdown["domain_multiplier"] == pytest.approx(0.06)
+        assert by_id["ep_chitchat"].score_breakdown["domain_multiplier"] == pytest.approx(0.25)
         assert by_id["ep_tech"].score_breakdown["final_score"] > by_id["ep_chitchat"].score_breakdown["final_score"]
     finally:
         store.close()

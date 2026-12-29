@@ -9,9 +9,9 @@ import logging
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
-from .config import ACTOR, FORGET_GRACE_DAYS, iso, nightly, now
+from .config import ACTOR, FORGET_GRACE_DAYS, iso, nightly, normalize_ts, now, parse_ts_strict
 from .drafts import DraftChecksumError, draft_checksum, parse_message_ids
 from .emotion import detect_mood
 from .episode import Block, Episode, RawEvent, parse_anchors
@@ -25,6 +25,7 @@ from .semantic import (
     ANALYSIS_URGENCIES,
     Analysis,
     SemanticAnalyzer,
+    marker_in_text,
     sanitize_analysis,
 )
 from .situations import coerce_situation_class
@@ -44,9 +45,29 @@ def _memory_write(fn):
 
 
 REDACTIONS = (
-    (re.compile(r"\b(?:\+?852[- ]?)?[2-9]\d{3}[- ]?\d{4}\b"), "[PHONE]"),
-    (re.compile(r"\b[A-Z]{1,3}[- ]?\d{2,4}[- ]?[A-Z]?\b"), "[PLATE]"),
-    (re.compile(r"\b\d{1,3}(?:\.[0-9]+){3}\b"), "[ADDRESS]"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}\b"), "[EMAIL]"),
+    (re.compile(r"(?<![\w+])\+\d{1,3}(?:[ -]?\d{2,5}){2,4}\b"), "[PHONE]"),
+    (
+        re.compile(
+            r"\b(?:852[ -]?[2-9]\d{3}[ -]?\d{4}"
+            r"|(?!(?:19|20)\d{2}[ -]?(?:0[1-9]|1[0-2]))[2-9]\d{3}[ -]\d{4})\b"
+        ),
+        "[PHONE]",
+    ),
+    (
+        re.compile(
+            r"(\bplate\s*[:#]?\s*|車牌\s*[:：]?\s*)[A-Z]{1,2}[ -]?\d{1,4}\b",
+            re.IGNORECASE,
+        ),
+        r"\1[PLATE]",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
+            r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![.\d])"
+        ),
+        "[ADDRESS]",
+    ),
 )
 
 
@@ -61,16 +82,16 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def clean_json(value: Any) -> Any:
+def clean_json(value: Any, *, sanitizer: Callable[[str], str] = redact) -> Any:
     if isinstance(value, str):
-        return redact(value)
+        return sanitizer(value)
     if isinstance(value, dict):
-        return {str(key): clean_json(item) for key, item in value.items()}
+        return {str(key): clean_json(item, sanitizer=sanitizer) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [clean_json(item) for item in value]
+        return [clean_json(item, sanitizer=sanitizer) for item in value]
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    return redact(str(value))
+    return sanitizer(str(value))
 
 
 @dataclass(frozen=True)
@@ -140,39 +161,44 @@ class Stance:
         policy: StancePolicy | None = None,
         promotion_policy: PromotionPolicy | None = None,
         analyzer: SemanticAnalyzer | None = None,
+        sanitizer: Callable[[str], str] | None = redact,
     ):
         self.store = store
         self.actor = actor or ACTOR
         self.policy = policy or StancePolicy()
         self.promotion_policy = promotion_policy or PromotionPolicy()
         self.analyzer = analyzer
+        self._sanitizer: Callable[[str], str] = sanitizer if sanitizer is not None else (lambda s: s)
         self._analysis_cache: dict[tuple[str, tuple[str, ...]], Analysis] = {}
+
+    def sanitize(self, text: str) -> str:
+        return self._sanitizer(text)
 
     def appraise(self, text: str, is_group: bool = False, addressed: bool | None = None) -> Appraisal:
         policy = self.policy.appraisal
         clean = (text or "").strip()
         lowered = clean.lower()
-        markers = tuple(m for m in policy.address_markers if m in lowered)
+        markers = tuple(m for m in policy.address_markers if marker_in_text(lowered, m))
         if addressed is None:
             addressed = (not is_group) or bool(markers) or lowered.startswith("@")
-        question = any(m in lowered for m in policy.question_markers) or clean.endswith("?")
-        if any(w in lowered for w in policy.urgency_markers):
+        question = any(marker_in_text(lowered, m) for m in policy.question_markers) or clean.endswith("?")
+        if any(marker_in_text(lowered, w) for w in policy.urgency_markers):
             urgency = "high"
         elif question:
             urgency = "normal"
         else:
             urgency = "low"
-        if any(w in lowered for w in policy.sensitive_markers):
+        if any(marker_in_text(lowered, w) for w in policy.sensitive_markers):
             safety = "sensitive"
-        elif any(w in lowered for w in policy.injection_markers):
+        elif any(marker_in_text(lowered, w) for w in policy.injection_markers):
             safety = "injection"
         else:
             safety = "normal"
         if question:
             intent = "question"
-        elif any(w in lowered for w in policy.remember_markers):
+        elif any(marker_in_text(lowered, w) for w in policy.remember_markers):
             intent = "remember"
-        elif any(w in lowered for w in policy.control_markers):
+        elif any(marker_in_text(lowered, w) for w in policy.control_markers):
             intent = "control"
         elif clean:
             intent = "statement"
@@ -201,8 +227,8 @@ class Stance:
     def _analyze(self, text: str, recent_context: list[str]) -> Analysis:
         if self.analyzer is None:
             return Analysis(reason="no-analyzer")
-        clean = redact(text or "")
-        context = tuple(redact(item or "") for item in recent_context)
+        clean = self.sanitize(text or "")
+        context = tuple(self.sanitize(item or "") for item in recent_context)
         key = (clean, context)
         cached = self._analysis_cache.get(key)
         if cached is not None:
@@ -371,8 +397,8 @@ class Stance:
     ) -> dict:
         if direction != "out":
             self.close_stale_blocks()
-        body = redact(text or "")
-        stamp = ts or iso()
+        body = self.sanitize(text or "")
+        stamp = normalize_ts(ts) if ts else iso()
         event_id = f"ev_{digest(chat + message_id + stamp + body)[:20]}"
         ev = RawEvent(
             id=event_id,
@@ -386,7 +412,7 @@ class Stance:
             body=body,
             media=tuple(media),
             reply_to_message_id=reply_to_message_id,
-            reply_to_meta=clean_json(reply_to_meta) if isinstance(reply_to_meta, dict) and reply_to_meta else {},
+            reply_to_meta=clean_json(reply_to_meta, sanitizer=self.sanitize) if isinstance(reply_to_meta, dict) and reply_to_meta else {},
             sender_name=sender_name,
             chat_name=chat_name,
         )
@@ -648,47 +674,50 @@ class Stance:
             raise PermissionError("runtime is paused; memory writes blocked")
         if not allow_pending and self.store.kv_get("bulk_approval", "none") == "pending":
             raise PermissionError("bulk-change approval is pending; memory writes blocked")
-        safe_body = redact(body)
+        safe_title = self.sanitize(title)
+        safe_body = self.sanitize(body)
+        safe_summary = self.sanitize(narrative_summary) if narrative_summary else ""
+        safe_thought = self.sanitize(subjective_thought) if subjective_thought else ""
         if situation_class and kind == "conversation":
             situation_class = coerce_situation_class(situation_class)
         if validate:
             require_episode(
                 body=safe_body,
                 kind=kind,
-                narrative_summary=narrative_summary,
-                subjective_thought=subjective_thought,
+                narrative_summary=safe_summary,
+                subjective_thought=safe_thought,
             )
         clean_anchors = tuple(
             cleaned
             for item in parse_anchors(anchors)
-            for cleaned in (" ".join(redact(item).split()),)
+            for cleaned in (" ".join(self.sanitize(item).split()),)
             if cleaned
         )
-        stamp = ts or iso()
+        stamp = normalize_ts(ts) if ts else iso()
         ep = Episode(
-            id=f"{id_prefix}_{now().strftime('%Y%m%d%H%M%S')}_{digest(title + safe_body + stamp + str(supersedes or ''))[:6]}",
+            id=f"{id_prefix}_{now().strftime('%Y%m%d%H%M%S')}_{digest(safe_title + safe_body + stamp + str(supersedes or ''))[:6]}",
             kind=kind,
             owner=owner,
             ts=stamp,
             source=source,
             confidence=confidence,
-            title=title,
+            title=safe_title,
             body=safe_body,
             tags=tuple(tags),
             block_id=block_id,
             chat=chat,
             message_ids=tuple(str(item) for item in message_ids if str(item)),
             media_refs=tuple(media_refs),
-            started_at=started_at,
-            ended_at=ended_at,
+            started_at=normalize_ts(started_at) if started_at else "",
+            ended_at=normalize_ts(ended_at) if ended_at else "",
             start_msg_id=start_msg_id,
             end_msg_id=end_msg_id,
-            narrative_summary=narrative_summary,
-            subjective_thought=subjective_thought,
+            narrative_summary=safe_summary,
+            subjective_thought=safe_thought,
             situation_class=situation_class,
             reconciliation_log={"supersedes": supersedes} if supersedes else {},
             anchors=clean_anchors,
-            metadata=clean_json(dict(metadata)) if isinstance(metadata, Mapping) and metadata else {},
+            metadata=clean_json(dict(metadata), sanitizer=self.sanitize) if isinstance(metadata, Mapping) and metadata else {},
         )
         if not self.store.insert_episode(ep):
             raise RuntimeError("episode id collision; retry")
@@ -1002,9 +1031,8 @@ class Stance:
             latest = self.store.latest_forget_events([episode_id]).get(episode_id)
             if latest and latest.get("kind") in {"quarantined", "applied"}:
                 continue
-            try:
-                created = datetime.fromisoformat(str(review.get("created_at") or ""))
-            except ValueError:
+            created = parse_ts_strict(review.get("created_at"))
+            if created is None:
                 continue
             due_at = iso(created + timedelta(days=FORGET_GRACE_DAYS))
             self.store.schedule_forget(

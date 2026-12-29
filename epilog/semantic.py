@@ -3,8 +3,21 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import re
 
 from .policy import AppraisalPolicy, TopicPolicy
+
+
+def marker_in_text(lowered: str, marker: str) -> bool:
+    """Match policy marker in lowered text while respecting ASCII word boundaries."""
+    m = str(marker or "").strip().lower()
+    if not m:
+        return False
+    prefix = r"(?<![a-z0-9_])" if (m[0].isascii() and (m[0].isalnum() or m[0] == "_")) else ""
+    suffix = r"(?![a-z0-9_])" if (m[-1].isascii() and (m[-1].isalnum() or m[-1] == "_")) else ""
+    if prefix or suffix:
+        return re.search(f"{prefix}{re.escape(m)}{suffix}", lowered) is not None
+    return m in lowered
 
 ANALYSIS_INTENTS = frozenset({"question", "statement", "request", "reflection"})
 ANALYSIS_URGENCIES = frozenset({"low", "normal", "high"})
@@ -51,14 +64,14 @@ class RuleBasedAnalyzer(SemanticAnalyzer):
     def analyze(self, text: str, recent_context: list[str]) -> Analysis:
         clean = (text or "").strip()
         lowered = clean.lower()
-        if any(word in lowered for word in self.appraisal.sensitive_markers):
+        if any(marker_in_text(lowered, word) for word in self.appraisal.sensitive_markers):
             safety = "sensitive"
-        elif any(word in lowered for word in self.appraisal.injection_markers):
+        elif any(marker_in_text(lowered, word) for word in self.appraisal.injection_markers):
             safety = "injection"
         else:
             safety = "normal"
-        question = any(mark in lowered for mark in self.appraisal.question_markers) or clean.endswith("?")
-        if any(word in lowered for word in self.appraisal.urgency_markers):
+        question = any(marker_in_text(lowered, mark) for mark in self.appraisal.question_markers) or clean.endswith("?")
+        if any(marker_in_text(lowered, word) for word in self.appraisal.urgency_markers):
             urgency = "high"
         elif question:
             urgency = "normal"
