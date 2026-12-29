@@ -24,7 +24,7 @@ Epilog almacena **Episodes** subjetivos —no registros crudos de chat— dentro
      Con `half_life_days = 45.0` y `floor = 0.35` por defecto, los recuerdos antiguos nunca caen a cero, mientras que los Episodes `protected` (`tags` con `protected` o `kind` en `soul` / `decision` / `owner_profile` / `policy`) permanecen estrictamente en `1.0`.
 4. **Atribución de Hablantes y Aislamiento entre Chats**
    - Las transcripciones multi-hablante verifican la atribución de declaraciones (`epilog/attribution.py`) para evitar confundir quién dijo qué en chats grupales.
-   - Toda consulta de recuperación se restringe a `(chat = ? OR chat = '')`, evitando que recuerdos de mensajes directos privados se filtren a grupos.
+   - Desde `v1.3`, pasar `allowed_scopes=[...]` (o `chat=...`) aplica filtrado estricto fail-closed (`chat IN (...)` / `chat = ?`) en SQL, candidatos vectoriales, comprobaciones de sustitución y expansión de grafos de 1 salto, **sin** respaldo implícito `OR chat = ''` (una lista vacía `allowed_scopes=[]` devuelve `[]`). Omitir ambos busca en todos los ámbitos.
 
 ---
 

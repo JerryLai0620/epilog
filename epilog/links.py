@@ -979,6 +979,148 @@ def _meaningful_shared_tag(evidence: Any) -> bool:
     return not seen_any
 
 
+def link_semantic_neighbors(
+    store: Any,
+    episode_id: str,
+    *,
+    min_sim: float,
+    max_links: int = 3,
+    same_kind_only: bool = True,
+    same_scope_only: bool = True,
+    vectors: Any = None,
+    created_by: str = SEMANTIC_ACTOR,
+) -> list[dict[str, Any]]:
+    """Explicitly link one episode to up to ``max_links`` highest-similarity neighbors.
+
+    ``min_sim`` is required (no hardcoded model-specific default). Defaults to
+    ``same_kind_only=True`` and ``same_scope_only=True`` to prevent accidental
+    cross-scope or cross-type edges. Enforces ``max_links`` across existing plus
+    newly inserted outgoing semantic edges for ``episode_id``.
+    """
+    ep_id = str(episode_id or "").strip()
+    cap = int(max_links)
+    if not ep_id or cap <= 0:
+        return []
+    threshold = float(min_sim)
+    src = store.get_episode(ep_id, include_forgotten=False)
+    if not src or src.get("forgotten"):
+        return []
+    retracted_of = getattr(store, "retracted_ids", None)
+    if callable(retracted_of) and ep_id in set(retracted_of([ep_id])):
+        return []
+
+    src_kind = str(src.get("kind") or "")
+    src_chat = str(src.get("chat") or "").strip()
+    if same_scope_only and not src_chat:
+        return []
+
+    existing_rows = store.conn.execute(
+        "SELECT to_episode_id FROM episode_links WHERE from_episode_id=? AND relation='semantic'",
+        (ep_id,),
+    ).fetchall()
+    existing_targets = {str(r[0]) for r in existing_rows}
+    remaining = cap - len(existing_targets)
+    if remaining <= 0:
+        return []
+
+    # Candidate query strictly honours same_kind_only / same_scope_only.
+    clauses = ["id <> ?"]
+    params: list[Any] = [ep_id]
+    if same_kind_only:
+        clauses.append("kind = ?")
+        params.append(src_kind)
+    if same_scope_only:
+        clauses.append("chat = ?")
+        params.append(src_chat)
+    rows = store.conn.execute(
+        f"SELECT id, kind, chat FROM episodes WHERE {' AND '.join(clauses)}",
+        tuple(params),
+    ).fetchall()
+    if not rows:
+        return []
+
+    candidate_ids = [str(r[0]) for r in rows]
+    gone: set[str] = set(retracted_of(candidate_ids)) if callable(retracted_of) else set()
+    forgotten_fn = getattr(store, "forgotten_map", None)
+    fgt: set[str] = set(forgotten_fn(candidate_ids)) if callable(forgotten_fn) else set()
+    sup_fn = getattr(store, "superseded_map", None)
+    if callable(sup_fn):
+        sup_scope = (src_chat,) if same_scope_only else None
+        sup: set[str] = set(sup_fn(candidate_ids, allowed_scopes=sup_scope))
+    else:
+        sup = set()
+    eligible_ids = [
+        cid for cid in candidate_ids
+        if cid not in gone and cid not in fgt and cid not in sup and cid not in existing_targets
+    ]
+    if not eligible_ids:
+        return []
+
+    vec_space = vectors
+    if vec_space is None:
+        if _vectors is None:
+            return []
+        loader = getattr(_vectors, "load_centered_corpus", None)
+        if not callable(loader):
+            return []
+        kind_filter = (src_kind,) if same_kind_only and src_kind else None
+        scope_filter = (src_chat,) if same_scope_only else None
+        vec_space, _ = loader(store.conn, kinds=kind_filter, allowed_scopes=scope_filter)
+    if not vec_space or ep_id not in vec_space:
+        return []
+
+    src_vec = vec_space[ep_id]
+    if hasattr(vec_space, "score_query"):
+        scored = vec_space.score_query(
+            src_vec,
+            floor=threshold,
+            k=remaining,
+            exclude=existing_targets | {ep_id},
+            subset_ids=eligible_ids,
+        )
+    else:
+        tmp_scored: list[tuple[str, float]] = []
+        for cid in eligible_ids:
+            if cid not in vec_space:
+                continue
+            sim = _safe_cosine(src_vec, vec_space[cid])
+            if sim >= threshold:
+                tmp_scored.append((cid, sim))
+        tmp_scored.sort(key=lambda pair: (-pair[1], pair[0]))
+        scored = tmp_scored[:remaining]
+
+    if not scored:
+        return []
+
+    inserted: list[dict[str, Any]] = []
+    with _write_scope(store):
+        for rank, (target_id, sim_score) in enumerate(scored, start=1):
+            evidence = {
+                "cosine_centered": _round(sim_score),
+                "rank": rank,
+                "same_kind_only": bool(same_kind_only),
+                "same_scope_only": bool(same_scope_only),
+            }
+            if store.insert_episode_link(
+                from_episode_id=ep_id,
+                to_episode_id=target_id,
+                relation="semantic",
+                score=sim_score,
+                evidence=evidence,
+                created_by=created_by,
+            ):
+                inserted.append(
+                    {
+                        "from_episode_id": ep_id,
+                        "to_episode_id": target_id,
+                        "relation": "semantic",
+                        "score": _round(sim_score),
+                        "evidence": evidence,
+                    }
+                )
+    return inserted
+
+
 def expand(
     store: Any,
     episode_ids: Sequence[str],
@@ -986,7 +1128,20 @@ def expand(
     hops: int = 1,
     max_extra: int = 3,
     min_score: float = 0.5,
+    allowed_scopes: Iterable[str] | None = None,
+    kinds: Iterable[str] | None = None,
 ) -> list[dict]:
+    scopes_set: set[str] | None = None
+    if allowed_scopes is not None:
+        scopes_set = {str(s).strip() for s in allowed_scopes if str(s or "").strip()}
+        if not scopes_set:
+            return []
+    kinds_set: set[str] | None = None
+    if kinds is not None:
+        kinds_set = {str(k).strip() for k in kinds if str(k or "").strip()}
+        if not kinds_set:
+            return []
+
     seeds: list[str] = []
     for value in episode_ids or ():
         seed = str(value or "").strip()
@@ -997,6 +1152,15 @@ def expand(
     if not seeds or hops <= 0 or max_extra <= 0:
         return []
 
+    def _row_allowed(row: Mapping[str, Any] | None) -> bool:
+        if not row or row.get("forgotten"):
+            return False
+        if scopes_set is not None and str(row.get("chat") or "").strip() not in scopes_set:
+            return False
+        if kinds_set is not None and str(row.get("kind") or "").strip() not in kinds_set:
+            return False
+        return True
+
     threshold = float(min_score)
     seen: set[str] = set(seeds)
     best: dict[str, dict[str, Any]] = {}
@@ -1004,11 +1168,19 @@ def expand(
     get_episode = getattr(store, "get_episode", None)
     seed_classes: set[str] = set()
     if callable(get_episode):
+        filtered_frontier: list[str] = []
         for seed in seeds:
             seed_row = get_episode(seed)
+            if (scopes_set is not None or kinds_set is not None) and not _row_allowed(seed_row):
+                continue
+            filtered_frontier.append(seed)
             klass = str((seed_row or {}).get("situation_class") or "").strip()
             if klass:
                 seed_classes.add(normalise_situation_class(klass) or klass)
+        if scopes_set is not None or kinds_set is not None:
+            frontier = filtered_frontier
+            if not frontier:
+                return []
     retracted_of = getattr(store, "retracted_ids", None)
     gone: set[str] = set(retracted_of()) if callable(retracted_of) else set()
 
@@ -1037,8 +1209,10 @@ def expand(
                 row = None
                 if callable(get_episode):
                     row = get_episode(target)
-                    if not row or row.get("forgotten"):
+                    if not _row_allowed(row):
                         continue
+                elif scopes_set is not None or kinds_set is not None:
+                    continue
                 current = candidates.get(target)
                 proposal = {
                     "episode_id": target,

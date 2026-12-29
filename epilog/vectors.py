@@ -29,18 +29,67 @@ _CACHE_LOCK = threading.RLock()
 _DB_WRITE_GEN: dict[str, int] = {}
 # Last observed PRAGMA data_version per connection id (detects external writes).
 _CONN_DATA_VERSION: dict[int, int] = {}
-# Cached centered corpora keyed by (db_key, model) -> (version_tuple, CenteredVectors, mean).
+# Cached centered corpora keyed by (db_key, model, kinds_key, scopes_key, ref_hash, qref_hash)
 _CORPUS_CACHE: dict[
-    tuple[str, str], tuple[tuple[Any, ...], "CenteredVectors", list[float]]
+    tuple[Any, ...], tuple[tuple[Any, ...], "CenteredVectors", list[float]]
 ] = {}
 _MAX_CACHED_CORPORA = 32
 _MAX_TRACKED_CONNS = 256
 
 
-class CenteredVectors(Mapping[str, list[float]]):
-    """Read-only mapping of centered unit vectors with optional multi-view MaxSim."""
+def _validate_reference_means(
+    reference_mean: Sequence[float] | None,
+    query_reference_mean: Sequence[float] | None,
+    *,
+    expected_dim: int | None = None,
+) -> tuple[list[float] | None, list[float] | None]:
+    """Normalise optional symmetric or asymmetric external reference means."""
+    if query_reference_mean is not None and reference_mean is None:
+        raise ValueError("query_reference_mean requires reference_mean")
+    ref = [float(x) for x in reference_mean] if reference_mean is not None else None
+    qref = [float(x) for x in query_reference_mean] if query_reference_mean is not None else None
+    if ref is not None and len(ref) == 0:
+        raise ValueError("reference_mean must not be empty")
+    if qref is not None and len(qref) == 0:
+        raise ValueError("query_reference_mean must not be empty")
+    if ref is not None and qref is not None and len(ref) != len(qref):
+        raise ValueError(
+            f"reference_mean ({len(ref)}) and query_reference_mean ({len(qref)}) dimensions differ"
+        )
+    if expected_dim is not None:
+        if ref is not None and len(ref) != expected_dim:
+            raise ValueError(
+                f"reference_mean dimension {len(ref)} does not match vector dimension {expected_dim}"
+            )
+        if qref is not None and len(qref) != expected_dim:
+            raise ValueError(
+                f"query_reference_mean dimension {len(qref)} does not match vector dimension {expected_dim}"
+            )
+    return ref, qref
 
-    __slots__ = ("ids", "id_to_index", "matrix", "_dict", "extra_views")
+
+def _mean_digest(mean: Sequence[float] | None) -> str:
+    if mean is None:
+        return ""
+    return hashlib.sha256(pack_vector(mean)).hexdigest()[:16]
+
+
+class CenteredVectors(Mapping[str, list[float]]):
+    """Read-only mapping of centered unit vectors with optional multi-view MaxSim.
+
+    Supports optional external ``reference_mean`` (document centering) and
+    ``query_reference_mean`` (query centering for asymmetric bi-encoders).
+    """
+
+    __slots__ = (
+        "ids",
+        "id_to_index",
+        "matrix",
+        "_dict",
+        "extra_views",
+        "reference_mean",
+        "query_reference_mean",
+    )
 
     def __init__(
         self,
@@ -49,7 +98,10 @@ class CenteredVectors(Mapping[str, list[float]]):
         matrix: Any = None,
         vectors: dict[str, list[float]] | None = None,
         extra_views: Mapping[str, tuple["CenteredVectors", list[float]]] | None = None,
+        reference_mean: Sequence[float] | None = None,
+        query_reference_mean: Sequence[float] | None = None,
     ) -> None:
+        ref, qref = _validate_reference_means(reference_mean, query_reference_mean)
         self.ids: tuple[str, ...] = tuple(str(i) for i in ids)
         self.id_to_index: dict[str, int] = {eid: idx for idx, eid in enumerate(self.ids)}
         self.matrix = matrix
@@ -57,6 +109,52 @@ class CenteredVectors(Mapping[str, list[float]]):
         self.extra_views: dict[str, tuple["CenteredVectors", list[float]]] = (
             dict(extra_views) if extra_views else {}
         )
+        self.reference_mean: list[float] | None = ref
+        self.query_reference_mean: list[float] | None = qref
+
+    @classmethod
+    def from_raw(
+        cls,
+        ids: Sequence[str],
+        raw_vectors: Sequence[Sequence[float]],
+        *,
+        reference_mean: Sequence[float] | None = None,
+        query_reference_mean: Sequence[float] | None = None,
+        extra_views: Mapping[str, tuple["CenteredVectors", list[float]]] | None = None,
+    ) -> "CenteredVectors":
+        """Center raw document vectors using self-mean or injected reference mean(s)."""
+        ref, qref = _validate_reference_means(reference_mean, query_reference_mean)
+        id_list = [str(i) for i in ids]
+        if not id_list or len(id_list) != len(raw_vectors):
+            if id_list and len(id_list) != len(raw_vectors):
+                raise ValueError("ids and raw_vectors must have the same length")
+            return cls((), reference_mean=ref, query_reference_mean=qref, extra_views=extra_views)
+        raw_map = dict(zip(id_list, raw_vectors))
+        dim = len(raw_vectors[0])
+        _validate_reference_means(ref, qref, expected_dim=dim)
+        if HAS_NUMPY:
+            mat = _np.asarray(raw_vectors, dtype=_np.float64)
+            cv, _ = _center_matrix_numpy(id_list, mat, reference_mean=ref)
+            cv.extra_views = dict(extra_views) if extra_views else {}
+            cv.reference_mean = ref
+            cv.query_reference_mean = qref
+            return cv
+        centered_dict, _ = _center_corpus_python(raw_map, reference_mean=ref)
+        return cls(
+            list(centered_dict.keys()),
+            vectors=centered_dict,
+            extra_views=extra_views,
+            reference_mean=ref,
+            query_reference_mean=qref,
+        )
+
+    def effective_query_mean(self, fallback_mean: Sequence[float] = ()) -> Sequence[float]:
+        """Return query centering mean: query_reference_mean -> reference_mean -> fallback."""
+        if self.query_reference_mean is not None:
+            return self.query_reference_mean
+        if self.reference_mean is not None:
+            return self.reference_mean
+        return fallback_mean
 
     def __getitem__(self, key: str) -> list[float]:
         if self._dict is not None:
@@ -232,12 +330,13 @@ class CenteredVectors(Mapping[str, list[float]]):
             return [], 0.0, 0.0
         excluded = {str(item) for item in exclude} if exclude else set()
 
+        primary_q_mean = self.effective_query_mean(primary_mean)
         if HAS_NUMPY and self.matrix is not None:
             best = _np.full(n, -1.0, dtype=_np.float64)
             has_any = False
             for rq in valid_queries:
                 try:
-                    pq = center_query(rq, primary_mean)
+                    pq = center_query(rq, primary_q_mean)
                 except ValueError:
                     continue
                 arr = self._dense_scores_for_projected(pq)
@@ -253,9 +352,12 @@ class CenteredVectors(Mapping[str, list[float]]):
                     continue
                 v_indices = [pair[0] for pair in valid_pairs]
                 p_indices = [pair[1] for pair in valid_pairs]
+                view_q_mean = view_cv.effective_query_mean(
+                    self.query_reference_mean if self.query_reference_mean is not None else view_mean
+                )
                 for rq in valid_queries:
                     try:
-                        pq_v = center_query(rq, view_mean)
+                        pq_v = center_query(rq, view_q_mean)
                     except ValueError:
                         continue
                     v_arr = view_cv._dense_scores_for_projected(pq_v)
@@ -298,7 +400,7 @@ class CenteredVectors(Mapping[str, list[float]]):
         has_any_py = False
         for rq in valid_queries:
             try:
-                pq = center_query(rq, primary_mean)
+                pq = center_query(rq, primary_q_mean)
             except ValueError:
                 continue
             arr_py = self._dense_scores_for_projected(pq)
@@ -310,9 +412,12 @@ class CenteredVectors(Mapping[str, list[float]]):
         for view_cv, view_mean in self.extra_views.values():
             if not len(view_cv):
                 continue
+            view_q_mean = view_cv.effective_query_mean(
+                self.query_reference_mean if self.query_reference_mean is not None else view_mean
+            )
             for rq in valid_queries:
                 try:
-                    pq_v = center_query(rq, view_mean)
+                    pq_v = center_query(rq, view_q_mean)
                 except ValueError:
                     continue
                 v_arr_py = view_cv._dense_scores_for_projected(pq_v)
@@ -667,8 +772,21 @@ def load_embeddings(conn: Any, *, model: str = EMBED_MODEL) -> dict[str, list[fl
     return {str(row[0]): unpack_vector(bytes(row[1])) for row in rows}
 
 
-def _center_matrix_numpy(ids: list[str], mat: Any) -> tuple[CenteredVectors, list[float]]:
-    mean_arr = mat.mean(axis=0)
+def _center_matrix_numpy(
+    ids: list[str],
+    mat: Any,
+    *,
+    reference_mean: Sequence[float] | None = None,
+    query_reference_mean: Sequence[float] | None = None,
+) -> tuple[CenteredVectors, list[float]]:
+    if reference_mean is not None:
+        mean_arr = _np.asarray(reference_mean, dtype=_np.float64)
+        if mean_arr.shape != (mat.shape[1],):
+            raise ValueError(
+                f"reference_mean dimension {mean_arr.shape} does not match matrix dim {mat.shape[1]}"
+            )
+    else:
+        mean_arr = mat.mean(axis=0)
     shifted = mat - mean_arr
     norms = _np.linalg.norm(shifted, axis=1, keepdims=True)
     safe_norms = _np.where(norms == 0.0, 1.0, norms)
@@ -677,12 +795,26 @@ def _center_matrix_numpy(ids: list[str], mat: Any) -> tuple[CenteredVectors, lis
     zero_mask = norms[:, 0] == 0.0
     if bool(_np.any(zero_mask)):
         normalized[zero_mask] = 0.0
-    return CenteredVectors(ids, matrix=normalized), mean_arr.tolist()
+    return (
+        CenteredVectors(
+            ids,
+            matrix=normalized,
+            reference_mean=reference_mean,
+            query_reference_mean=query_reference_mean,
+        ),
+        mean_arr.tolist(),
+    )
 
 
-def _build_centered_from_rows(rows: Sequence[Any]) -> tuple[CenteredVectors, list[float]]:
+def _build_centered_from_rows(
+    rows: Sequence[Any],
+    *,
+    reference_mean: Sequence[float] | None = None,
+    query_reference_mean: Sequence[float] | None = None,
+) -> tuple[CenteredVectors, list[float]]:
+    ref, qref = _validate_reference_means(reference_mean, query_reference_mean)
     if not rows:
-        return CenteredVectors(()), []
+        return CenteredVectors((), reference_mean=ref, query_reference_mean=qref), (list(ref) if ref is not None else [])
     if HAS_NUMPY:
         ids: list[str] = []
         blobs: list[bytes] = []
@@ -703,25 +835,71 @@ def _build_centered_from_rows(rows: Sequence[Any]) -> tuple[CenteredVectors, lis
             blobs.append(blob)
         if valid and byte_len is not None and ids:
             dim = byte_len // 4
+            _validate_reference_means(ref, qref, expected_dim=dim)
             buf = b"".join(blobs)
             mat = _np.frombuffer(buf, dtype="<f4").reshape(len(ids), dim).astype(_np.float64)
-            return _center_matrix_numpy(ids, mat)
-        return CenteredVectors(()), []
+            return _center_matrix_numpy(ids, mat, reference_mean=ref, query_reference_mean=qref)
+        return CenteredVectors((), reference_mean=ref, query_reference_mean=qref), (list(ref) if ref is not None else [])
     raw = {str(row[0]): unpack_vector(bytes(row[1])) for row in rows}
-    centered_dict, mean = _center_corpus_python(raw)
-    return CenteredVectors(list(centered_dict.keys()), vectors=centered_dict), mean
+    centered_dict, mean = _center_corpus_python(raw, reference_mean=ref)
+    return (
+        CenteredVectors(
+            list(centered_dict.keys()),
+            vectors=centered_dict,
+            reference_mean=ref,
+            query_reference_mean=qref,
+        ),
+        mean,
+    )
+
+
+def _norm_filter_tuple(values: Sequence[str] | None) -> tuple[str, ...] | None:
+    if values is None:
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        item = str(raw or "").strip()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
 
 
 def load_centered_corpus(
     conn: Any,
     *,
     model: str = EMBED_MODEL,
+    kinds: Sequence[str] | None = None,
+    allowed_scopes: Sequence[str] | None = None,
+    reference_mean: Sequence[float] | None = None,
+    query_reference_mean: Sequence[float] | None = None,
 ) -> tuple[CenteredVectors, list[float]]:
-    """Load, mean-center, and cache legacy + multi-view embeddings."""
+    """Load, mean-center, and cache legacy + multi-view embeddings.
+
+    Optional ``kinds`` and ``allowed_scopes`` strictly filter via ``episodes``
+    (empty whitelist fails closed to an empty corpus). Optional external
+    ``reference_mean`` (and ``query_reference_mean`` for asymmetric bi-encoders)
+    override corpus self-centering for zero-drift vector spaces.
+    """
+    ref, qref = _validate_reference_means(reference_mean, query_reference_mean)
+    kinds_key = _norm_filter_tuple(kinds)
+    scopes_key = _norm_filter_tuple(allowed_scopes)
+    if (kinds_key is not None and not kinds_key) or (scopes_key is not None and not scopes_key):
+        return CenteredVectors((), reference_mean=ref, query_reference_mean=qref), (list(ref) if ref is not None else [])
+
     model_str = str(model)
     db_key = _conn_db_key(conn)
     dv = _conn_data_version(conn)
     conn_id = id(conn)
+    cache_key = (
+        db_key,
+        model_str,
+        tuple(sorted(kinds_key)) if kinds_key is not None else None,
+        tuple(sorted(scopes_key)) if scopes_key is not None else None,
+        _mean_digest(ref),
+        _mean_digest(qref),
+    )
 
     # Cheap metadata fingerprint across both legacy and multi-view tables.
     try:
@@ -759,13 +937,13 @@ def load_centered_corpus(
             _CONN_DATA_VERSION[conn_id] = dv
             write_gen = _DB_WRITE_GEN.get(db_key, 0)
             version = (write_gen, 0, 0, "", 0, 0, "")
-            cache_key = (db_key, model_str)
             cached = _CORPUS_CACHE.get(cache_key)
             if cached is not None and cached[0] == version:
                 return cached[1], cached[2]
-            empty = CenteredVectors(())
-            _CORPUS_CACHE[cache_key] = (version, empty, [])
-            return empty, []
+            empty = CenteredVectors((), reference_mean=ref, query_reference_mean=qref)
+            empty_mean = list(ref) if ref is not None else []
+            _CORPUS_CACHE[cache_key] = (version, empty, empty_mean)
+            return empty, empty_mean
 
     with _CACHE_LOCK:
         prev_dv = _CONN_DATA_VERSION.get(conn_id)
@@ -786,10 +964,37 @@ def load_centered_corpus(
             v_max_rowid,
             v_max_updated,
         )
-        cache_key = (db_key, model_str)
         cached = _CORPUS_CACHE.get(cache_key)
         if cached is not None and cached[0] == version:
             return cached[1], cached[2]
+
+    # When kinds or allowed_scopes are explicitly specified, restrict strictly via episodes.
+    eligible_ids: set[str] | None = None
+    if kinds_key is not None or scopes_key is not None:
+        clauses: list[str] = []
+        ep_params: list[Any] = []
+        if kinds_key is not None:
+            k_marks = ",".join("?" for _ in kinds_key)
+            clauses.append(f"kind IN ({k_marks})")
+            ep_params.extend(kinds_key)
+        if scopes_key is not None:
+            s_marks = ",".join("?" for _ in scopes_key)
+            clauses.append(f"chat IN ({s_marks})")
+            ep_params.extend(scopes_key)
+        where_sql = " AND ".join(clauses)
+        eligible_ids = {
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT id FROM episodes WHERE {where_sql}",
+                tuple(ep_params),
+            ).fetchall()
+        }
+        if not eligible_ids:
+            empty = CenteredVectors((), reference_mean=ref, query_reference_mean=qref)
+            empty_mean = list(ref) if ref is not None else []
+            with _CACHE_LOCK:
+                _CORPUS_CACHE[cache_key] = (version, empty, empty_mean)
+            return empty, empty_mean
 
     full_by_id: dict[str, bytes] = {}
     if row_count > 0:
@@ -797,37 +1002,54 @@ def load_centered_corpus(
             "SELECT episode_id, vector FROM episode_embeddings WHERE model=?",
             (model_str,),
         ).fetchall():
-            full_by_id[str(row[0])] = bytes(row[1])
+            eid = str(row[0])
+            if eligible_ids is None or eid in eligible_ids:
+                full_by_id[eid] = bytes(row[1])
 
-    event_rows: list[tuple[str, bytes]] = []
+    extra_rows_by_view: dict[str, list[tuple[str, bytes]]] = {}
     if v_count > 0:
         for row in conn.execute(
             "SELECT episode_id, view, vector FROM episode_view_embeddings WHERE model=?",
             (model_str,),
         ).fetchall():
             eid = str(row[0])
+            if eligible_ids is not None and eid not in eligible_ids:
+                continue
             view_name = str(row[1])
             blob = bytes(row[2])
             if view_name == "full":
                 full_by_id[eid] = blob
-            elif view_name == "event":
-                event_rows.append((eid, blob))
+            else:
+                extra_rows_by_view.setdefault(view_name, []).append((eid, blob))
 
-    # Ensure every episode with an event view also has a primary slot so ids is complete.
-    for eid, blob in event_rows:
-        full_by_id.setdefault(eid, blob)
+    # Ensure every episode with an extra view also has a primary slot so ids is complete.
+    for v_rows in extra_rows_by_view.values():
+        for eid, blob in v_rows:
+            full_by_id.setdefault(eid, blob)
 
     if not full_by_id:
-        empty = CenteredVectors(())
+        empty = CenteredVectors((), reference_mean=ref, query_reference_mean=qref)
+        empty_mean = list(ref) if ref is not None else []
         with _CACHE_LOCK:
-            _CORPUS_CACHE[cache_key] = (version, empty, [])
-        return empty, []
+            _CORPUS_CACHE[cache_key] = (version, empty, empty_mean)
+        return empty, empty_mean
 
-    centered, mean = _build_centered_from_rows(list(full_by_id.items()))
-    if event_rows and len(centered):
-        event_cv, event_mean = _build_centered_from_rows(event_rows)
-        if len(event_cv):
-            centered.extra_views["event"] = (event_cv, event_mean)
+    centered, mean = _build_centered_from_rows(
+        list(full_by_id.items()),
+        reference_mean=ref,
+        query_reference_mean=qref,
+    )
+    if len(centered):
+        for view_name, v_rows in extra_rows_by_view.items():
+            if not v_rows:
+                continue
+            view_cv, view_mean = _build_centered_from_rows(
+                v_rows,
+                reference_mean=ref,
+                query_reference_mean=qref,
+            )
+            if len(view_cv):
+                centered.extra_views[view_name] = (view_cv, view_mean)
 
     with _CACHE_LOCK:
         if len(_CORPUS_CACHE) >= _MAX_CACHED_CORPORA:
@@ -836,9 +1058,13 @@ def load_centered_corpus(
     return centered, mean
 
 
-def _center_corpus_python(vectors: Mapping[str, Any]) -> tuple[dict[str, list[float]], list[float]]:
+def _center_corpus_python(
+    vectors: Mapping[str, Any],
+    *,
+    reference_mean: Sequence[float] | None = None,
+) -> tuple[dict[str, list[float]], list[float]]:
     if not vectors:
-        return {}, []
+        return {}, ([float(x) for x in reference_mean] if reference_mean is not None else [])
     try:
         dims = {len(vec) for vec in vectors.values()}
     except TypeError:
@@ -848,12 +1074,19 @@ def _center_corpus_python(vectors: Mapping[str, Any]) -> tuple[dict[str, list[fl
     dim = dims.pop()
     if not dim:
         return {}, []
-    count = len(vectors)
-    mean = [0.0] * dim
-    for vec in vectors.values():
-        for index, value in enumerate(vec):
-            mean[index] += float(value)
-    mean = [value / count for value in mean]
+    if reference_mean is not None:
+        if len(reference_mean) != dim:
+            raise ValueError(
+                f"reference_mean dimension {len(reference_mean)} does not match vector dimension {dim}"
+            )
+        mean = [float(x) for x in reference_mean]
+    else:
+        count = len(vectors)
+        mean = [0.0] * dim
+        for vec in vectors.values():
+            for index, value in enumerate(vec):
+                mean[index] += float(value)
+        mean = [value / count for value in mean]
     centered: dict[str, list[float]] = {}
     for episode_id, vec in vectors.items():
         centered[str(episode_id)] = normalize(
@@ -862,10 +1095,16 @@ def _center_corpus_python(vectors: Mapping[str, Any]) -> tuple[dict[str, list[fl
     return centered, mean
 
 
-def center_corpus(vectors: Mapping[str, Any]) -> tuple[dict[str, list[float]], list[float]]:
+def center_corpus(
+    vectors: Mapping[str, Any],
+    *,
+    reference_mean: Sequence[float] | None = None,
+    query_reference_mean: Sequence[float] | None = None,
+) -> tuple[dict[str, list[float]], list[float]]:
     """Mean-center and L2-normalize a corpus; return ``(centered, mean)``."""
+    ref, _qref = _validate_reference_means(reference_mean, query_reference_mean)
     if not vectors:
-        return {}, []
+        return {}, (list(ref) if ref is not None else [])
     if HAS_NUMPY:
         ids: list[str] = []
         rows: list[Any] = []
@@ -883,10 +1122,13 @@ def center_corpus(vectors: Mapping[str, Any]) -> tuple[dict[str, list[float]], l
             rows.append(vec)
         if not dim:
             return {}, []
+        _validate_reference_means(ref, _qref, expected_dim=dim)
         mat = _np.asarray(rows, dtype=_np.float64)
-        centered_obj, mean = _center_matrix_numpy(ids, mat)
+        centered_obj, mean = _center_matrix_numpy(
+            ids, mat, reference_mean=ref, query_reference_mean=_qref
+        )
         return centered_obj.as_dict(), mean
-    return _center_corpus_python(vectors)
+    return _center_corpus_python(vectors, reference_mean=ref)
 
 
 def center_query(query: Any, mean: Sequence[float]) -> list[float]:

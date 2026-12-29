@@ -161,6 +161,8 @@ class EpisodeDraft:
     review_decision: str = "approved"
     validate: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    anchor: str = ""
+    salience: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -860,6 +862,8 @@ class SessionBuffer:
                 end_msg_id=end_msg,
                 ts=flushed_at,
                 metadata=merged_meta,
+                anchor=effective_draft.anchor,
+                salience=effective_draft.salience,
             )
 
             if effective_draft.review_decision:

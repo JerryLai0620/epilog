@@ -25,7 +25,7 @@ Epilog stores subjective **Episodes**—not raw chat logs—inside an append-onl
      Default `half_life_days = 45.0` and `floor = 0.35`, ensuring old memories never vanish to zero while `protected` Episodes (`tags` containing `protected` or `kind` in `soul` / `decision` / `owner_profile` / `policy`) remain strictly `1.0`.
 4. **Opt-In Speaker Attribution & Per-Chat Scoping**
    - Multi-speaker pipelines can verify speaker claims via `epilog/attribution.py` (`attribution_gate` / `speaker_tags`) before approving group summaries.
-   - Passing `chat=...` scopes recall queries to `(chat = ? OR chat = '')` so private DM memories do not leak into a scoped group query; omitting `chat` searches across all chats.
+   - In `v1.3`, passing `allowed_scopes=[...]` (or `chat=...`) enforces strict fail-closed `chat IN (...)` / `chat = ?` filtering across SQL recall, vector candidates, supersession checks, and 1-hop graph expansion with **no** implicit `OR chat = ''` fallback (an empty `allowed_scopes=[]` returns `[]`). Omitting both searches all scopes.
 
 ---
 
