@@ -59,7 +59,7 @@ flowchart TD
 
 ## Inicio Rápido
 
-**Requisitos previos**: Python 3.10+ y cero dependencias externas para el núcleo (solo biblioteca estándar + SQLite FTS5).
+**Requisitos previos**: Python 3.11+ y cero dependencias externas para el núcleo (solo biblioteca estándar + SQLite FTS5).
 Puedes ejecutarlo directamente desde la raíz del repositorio (`python3 -m epilog ...`) o instalarlo opcionalmente en modo editable con `pip install -e .`.
 
 ### 1. Ejecutar Ejemplos Offline (Sin Clave API)

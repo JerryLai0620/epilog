@@ -59,7 +59,7 @@ flowchart TD
 
 ## 快速开始
 
-**前置条件**：Python 3.10+，核心引擎零外部包依赖（仅使用标准库与 SQLite FTS5）。
+**前置条件**：Python 3.11+，核心引擎零外部包依赖（仅使用标准库与 SQLite FTS5）。
 可直接于仓库根目录运行（`python3 -m epilog ...`），或可选配可编辑安装 `pip install -e .`。
 
 ### 1. 运行离线示例（零 API Key）

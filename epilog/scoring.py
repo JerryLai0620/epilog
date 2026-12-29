@@ -29,13 +29,13 @@ EPHEMERAL_TAGS: frozenset[str] = frozenset({
 })
 
 _TECH_ASCII_TERMS: frozenset[str] = frozenset({
-    "api", "architecture", "backend", "benchmark", "bug", "cache", "cli", "code",
+    "api", "architecture", "auth", "backend", "benchmark", "bug", "cache", "cli", "code",
     "coding", "comfyui", "config", "container", "database", "db", "debug", "deploy",
     "devops", "docker", "endpoint", "engineering", "error", "exception", "frontend",
     "fts", "fts5", "git", "gpu", "http", "infra", "json", "latency", "launchd",
-    "linux", "lora", "mcp", "migration", "pipeline", "pytest", "python", "query",
-    "refactor", "repo", "runtime", "schema", "script", "server", "sql", "sqlite",
-    "ssh", "systemd", "tech", "technical", "test", "tests", "traceback", "vram",
+    "linux", "lock", "lora", "mcp", "migration", "pipeline", "pytest", "python", "query",
+    "refactor", "repo", "runtime", "schema", "script", "server", "socket", "sql", "sqlite",
+    "ssh", "systemd", "tech", "technical", "test", "tests", "token", "traceback", "vram",
     "webhook", "work", "workflow",
 })
 _TECH_CJK_TERMS: tuple[str, ...] = (
@@ -65,7 +65,7 @@ class ScoringConfig:
     ephemeral_half_life_days: float = EPHEMERAL_HALF_LIFE_DAYS
     provisional_multiplier: float = 0.85
     needs_revision_multiplier: float = 0.50
-    domain_mismatch_multiplier: float = 0.06
+    domain_mismatch_multiplier: float = 0.25
     cutoff: float = 0.08
     lexical_norm_cap: float = 1.10
     lexical_weight: float = 1.0
@@ -263,7 +263,7 @@ def domain_multiplier(
     query_domain: str,
     ep_domain: str,
     *,
-    mismatch_multiplier: float = 0.06,
+    mismatch_multiplier: float = 0.25,
     protected: bool = False,
 ) -> float:
     """Apply mismatch penalty when query and non-protected episode domains conflict."""

@@ -78,18 +78,31 @@ def _normalise(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
 
+def _hint_matches(lowered: str, hint: str) -> bool:
+    h = hint.strip().lower()
+    if not h:
+        return False
+    prefix = r"(?<![a-z0-9_])" if (h[0].isascii() and (h[0].isalnum() or h[0] == "_")) else ""
+    suffix = r"(?![a-z0-9_])" if (h[-1].isascii() and (h[-1].isalnum() or h[-1] == "_")) else ""
+    if prefix or suffix:
+        return re.search(f"{prefix}{re.escape(h)}{suffix}", lowered) is not None
+    return h in lowered
+
+
 def situation_of(text: str) -> str:
     low = _normalise(text)
     for name, hints in SITUATIONS:
-        if any(h in low for h in hints):
+        if any(_hint_matches(low, h) for h in hints):
             return name
     return "unknown"
 
 
 def situation_from_tags(tags: str) -> str:
-    low = tags.lower()
+    tag_tokens = {tok for tok in re.split(r"[,;\s]+", str(tags or "").lower()) if tok}
+    if not tag_tokens:
+        return ""
     for name, hints in TAG_SITUATIONS:
-        if any(h in low for h in hints):
+        if any(h.lower() in tag_tokens for h in hints):
             return name
     return ""
 

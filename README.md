@@ -4,7 +4,7 @@
 
 **A governed, episode-native memory engine for AI agents and companions.**
 
-Epilog stores subjective **Episodes**—not raw chat logs—inside an append-only SQLite ledger. Every memory write passes through a deterministic write gate and an orthogonal dual-axis Critic Gate, while retrieval combines parallel hybrid search with bounded read-time exponential decay and strict per-chat isolation.
+Epilog stores subjective **Episodes**—not raw chat logs—inside an append-only SQLite ledger. Writes pass through `Stance` (runtime control & pluggable sanitization), with opt-in dual-axis Critic Gate (`epilog/critic.py`) and speaker attribution (`epilog/attribution.py`) helpers that host applications wire into their review flow, while retrieval combines parallel hybrid search with bounded read-time exponential decay and optional per-chat scoping.
 
 ---
 
@@ -14,7 +14,8 @@ Epilog stores subjective **Episodes**—not raw chat logs—inside an append-onl
    - SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers enforce immutability on `episodes`, `claims`, `episode_reviews`, `episode_links`, and `episode_retractions`.
    - Mistakes or outdated facts are corrected via **`supersedes`** links and **`episode_retractions`**—excluded from recall and FTS5 immediately while remaining readable by ID for audit.
    - Rejected memories enter review-driven quarantine (`rejected` → 7-day grace window → `episode_tombstones` content-hash audit record).
-2. **Orthogonal Dual-Axis Critic Gate (`epilog/critic.py`)**
+2. **Opt-In Orthogonal Dual-Axis Critic Gate (`epilog/critic.py`)**
+   - Host pipelines can evaluate candidate drafts through `critic.decide(...)` before recording an `episode_reviews` decision (`CLI remember` and `SessionBuffer` allow callers to set review decisions explicitly, defaulting to `"approved"` when no external critic is wired).
    - **Axis 1 — Risk / Safety (`human` / `needs_revision`)**: `fact_conflict`, `attribution_conflict`, failed `attribution` or `safety` gates, protected kinds/topics (`soul`, `decision`, `owner_profile`, `policy`), and state-flip markers (`decision_flip`) always require human review regardless of confidence.
    - **Axis 2 — Value / Confidence (`drop` / `park` / `provisional` / `auto_approve`)**: Pure greetings, media-only chatter, and low-confidence `low_value` noise drop cleanly; uncertain routine items stay recallable as `provisional` (`× 0.85` governance weight); verified low-risk routines auto-approve (`auto:1`).
 3. **Parallel Hybrid Recall with Bounded Read-Time Decay (`epilog/minimal/`)**
@@ -22,9 +23,9 @@ Epilog stores subjective **Episodes**—not raw chat logs—inside an append-onl
    - **Read-Time Decay**: Unprotected Episodes decay purely at read time without mutating stored rows:
      $$w = \text{floor} + (1 - \text{floor}) \cdot 0.5^{\text{age\_days} / \text{half\_life\_days}}$$
      Default `half_life_days = 45.0` and `floor = 0.35`, ensuring old memories never vanish to zero while `protected` Episodes (`tags` containing `protected` or `kind` in `soul` / `decision` / `owner_profile` / `policy`) remain strictly `1.0`.
-4. **Speaker Attribution & Cross-Chat Isolation**
-   - Multi-speaker transcripts check speaker claims (`epilog/attribution.py`) to prevent conflating who said what in group chats.
-   - Every recall query scopes strictly to `(chat = ? OR chat = '')`, preventing private DM memories from leaking into group conversations.
+4. **Opt-In Speaker Attribution & Per-Chat Scoping**
+   - Multi-speaker pipelines can verify speaker claims via `epilog/attribution.py` (`attribution_gate` / `speaker_tags`) before approving group summaries.
+   - Passing `chat=...` scopes recall queries to `(chat = ? OR chat = '')` so private DM memories do not leak into a scoped group query; omitting `chat` searches across all chats.
 
 ---
 
@@ -59,7 +60,7 @@ flowchart TD
 
 ## Quickstart
 
-**Prerequisites**: Python 3.10+ with zero external core dependencies (stdlib + SQLite FTS5 only).
+**Prerequisites**: Python 3.11+ with zero external core dependencies (stdlib + SQLite FTS5 only).
 Run commands directly from the repository root (`python3 -m epilog ...`), or optionally install editable with `pip install -e .`.
 
 ### 1. Run Offline Examples (Zero API Key)

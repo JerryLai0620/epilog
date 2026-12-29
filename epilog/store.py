@@ -563,6 +563,7 @@ class Store:
         if init_schema:
             with self.write_lock():
                 self.conn.execute("PRAGMA busy_timeout=15000")
+                self.conn.execute("PRAGMA recursive_triggers=ON")
                 if not self._is_memory:
                     self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.execute("PRAGMA synchronous=NORMAL")
@@ -571,6 +572,7 @@ class Store:
                     self._secure_db_files()
         else:
             self.conn.execute("PRAGMA busy_timeout=15000")
+            self.conn.execute("PRAGMA recursive_triggers=ON")
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self._fts_enabled = (
                 self.conn.execute(
@@ -740,6 +742,20 @@ class Store:
 
     @contextmanager
     def transaction(self):
+        if self.conn.in_transaction:
+            sp = f"sp_{uuid.uuid4().hex[:12]}"
+            self.conn.execute(f"SAVEPOINT {sp}")
+            try:
+                yield
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    self.conn.execute(f"RELEASE SAVEPOINT {sp}")
+                raise
+            else:
+                if self.conn.in_transaction:
+                    self.conn.execute(f"RELEASE SAVEPOINT {sp}")
+            return
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -1062,12 +1078,16 @@ class Store:
             raise KeyError(f"unknown episode: {episode_id}")
         reviewer = reviewer or self.default_actor
         try:
+            from .config import normalize_ts
+
+            stamp = normalize_ts(created_at) if created_at else self.now_iso()
             self.conn.execute(
                 "INSERT INTO episode_reviews"
                 " (id, episode_id, decision, note, reviewer, created_at)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (review_id, episode_id, decision, note, reviewer, created_at or self.now_iso()),
+                (review_id, episode_id, decision, note, reviewer, stamp),
             )
+            _bump_store_cache_gen(self.conn)
             return True
         except sqlite3.IntegrityError:
             return False
@@ -1326,14 +1346,12 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        from datetime import datetime
-        from .config import now
+        from .config import now, parse_ts_strict
 
-        try:
-            last = datetime.fromisoformat(row["last_at"])
-            if (now() - last).total_seconds() > max_gap_seconds:
-                return None
-        except ValueError:
+        last = parse_ts_strict(row["last_at"])
+        if last is None:
+            return None
+        if (now() - last).total_seconds() > max_gap_seconds:
             return None
         return dict(row)
 
@@ -1502,22 +1520,17 @@ class Store:
         max_messages: int = 0,
         max_span_minutes: int = 0,
     ) -> list[tuple[dict, str]]:
-        from datetime import datetime
-        from .config import now
+        from .config import now, parse_ts_strict
 
         busy = self._chats_with_running_turns()
         out: list[tuple[dict, str]] = []
         for row in self.conn.execute("SELECT * FROM blocks WHERE status='open'").fetchall():
             if row["chat"] in busy:
                 continue
-            try:
-                age = (now() - datetime.fromisoformat(row["last_at"])).total_seconds()
-            except ValueError:
-                age = 0
-            try:
-                span = (now() - datetime.fromisoformat(row["started_at"])).total_seconds()
-            except ValueError:
-                span = 0
+            last_dt = parse_ts_strict(row["last_at"])
+            age = (now() - last_dt).total_seconds() if last_dt is not None else 0
+            start_dt = parse_ts_strict(row["started_at"])
+            span = (now() - start_dt).total_seconds() if start_dt is not None else 0
             count = len([x for x in (row["message_ids"] or "").split(",") if x])
             if age > max_gap_seconds:
                 out.append((dict(row), "idle"))
@@ -1528,15 +1541,12 @@ class Store:
         return out
 
     def _chats_with_running_turns(self, *, max_age_seconds: int = 7200) -> set[str]:
-        from datetime import datetime
-        from .config import now
+        from .config import now, parse_ts_strict
 
         busy: set[str] = set()
         for row in self.conn.execute("SELECT chat, created_at FROM turns WHERE status='running'").fetchall():
-            try:
-                age = (now() - datetime.fromisoformat(row["created_at"])).total_seconds()
-            except ValueError:
-                age = 0
+            created_dt = parse_ts_strict(row["created_at"])
+            age = (now() - created_dt).total_seconds() if created_dt is not None else 0
             if age <= max_age_seconds:
                 busy.add(row["chat"])
         return busy
@@ -1586,12 +1596,33 @@ class Store:
             if cached is not None and cached[0] == gen:
                 return cached[1]
         rows = self.conn.execute(
-            "SELECT id, json_extract(reconciliation_log,'$.supersedes') AS supersedes"
+            "SELECT id, json_extract(reconciliation_log,'$.supersedes') AS supersedes,"
+            f" CASE WHEN ({NOT_RETRACTED} AND {NOT_FORGOTTEN}) THEN 1 ELSE 0 END AS is_active"
             " FROM episodes WHERE json_valid(reconciliation_log)"
             " AND json_extract(reconciliation_log,'$.supersedes') IS NOT NULL"
+            " AND json_extract(reconciliation_log,'$.supersedes') <> ''"
+            " AND ("
+            "  SELECT r.decision FROM episode_reviews r"
+            "  WHERE r.episode_id = episodes.id"
+            "  ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
+            " ) = 'approved'"
             " ORDER BY ts ASC, rowid ASC"
         ).fetchall()
-        mapping = {str(r["supersedes"]): str(r["id"]) for r in rows if r["supersedes"]}
+        active_ids = {str(r["id"]) for r in rows if int(r["is_active"] or 0) == 1}
+        superseded_by: dict[str, str] = {}
+        for r in rows:
+            sup = str(r["supersedes"] or "")
+            if sup:
+                superseded_by[sup] = str(r["id"])
+        mapping: dict[str, str] = {}
+        for old_id, head in list(superseded_by.items()):
+            seen = {old_id}
+            cur = head
+            while cur in superseded_by and cur not in seen:
+                seen.add(cur)
+                cur = superseded_by[cur]
+            if cur not in seen and cur in active_ids:
+                mapping[old_id] = cur
         with _STORE_CACHE_LOCK:
             if len(_SUPERSEDED_CACHE) >= 32:
                 _SUPERSEDED_CACHE.clear()
