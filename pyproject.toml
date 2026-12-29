@@ -5,22 +5,40 @@ build-backend = "hatchling.build"
 [project]
 name = "epilog-mem"
 version = "1.3.0"
-description = "Governed, episode-native memory engine with append-only auditability, dual-axis critic gating, and bounded read-time decay"
+description = "Single-file SQLite memory engine for AI agents: zero LLM calls on write, append-only auditability, and fail-closed multi-scope isolation"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "epilog contributors" }]
-keywords = ["memory", "episodes", "recall", "critic-gate", "sqlite", "agents"]
+keywords = [
+  "agent-memory",
+  "memory",
+  "episodes",
+  "sqlite",
+  "fts5",
+  "hybrid-search",
+  "audit-log",
+  "multi-scope",
+  "agents",
+]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Topic :: Database",
   "Topic :: Software Development :: Libraries",
+  "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/JerryLai0620/epilog"
+Repository = "https://github.com/JerryLai0620/epilog"
+Issues = "https://github.com/JerryLai0620/epilog/issues"
 
 [project.optional-dependencies]
 embeddings = ["fastembed>=0.3"]
