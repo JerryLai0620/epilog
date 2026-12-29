@@ -10,6 +10,7 @@ and never invokes an LLM or external service.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -73,6 +74,9 @@ class ScoringConfig:
     semantic_weight: float = 1.25
     link_weight: float = 0.60
     rrf_k: int = 60
+    salience_enabled: bool = True
+    salience_min: float = 0.75
+    salience_max: float = 1.35
 
 
 def _parse_metadata(raw: Any) -> dict[str, Any]:
@@ -296,6 +300,36 @@ def normalize_rrf_score(raw_rrf: float, max_rrf: float) -> float:
     return min(1.0, max(0.0, float(raw_rrf) / float(max_rrf)))
 
 
+def salience_multiplier(
+    row: Mapping[str, Any],
+    *,
+    config: ScoringConfig | None = None,
+) -> tuple[float, float]:
+    """Return ``(raw_salience, bounded_multiplier)`` orthogonal to decay tiers."""
+    cfg = config or ScoringConfig()
+    raw = row.get("salience")
+    if raw is None:
+        meta = _parse_metadata(row.get("metadata"))
+        raw = meta.get("salience", 1.0)
+    if isinstance(raw, bool):
+        sal = 1.0
+    else:
+        try:
+            sal = float(raw)
+        except (TypeError, ValueError):
+            sal = 1.0
+        if not math.isfinite(sal) or sal <= 0.0:
+            sal = 1.0
+    if not cfg.salience_enabled:
+        return sal, 1.0
+    lo = float(cfg.salience_min)
+    hi = float(cfg.salience_max)
+    if lo > hi:
+        lo, hi = hi, lo
+    mult = max(lo, min(hi, sal))
+    return sal, mult
+
+
 def score_candidate(
     row: Mapping[str, Any],
     *,
@@ -308,7 +342,12 @@ def score_candidate(
     config: ScoringConfig | None = None,
     cutoff_override: float | None = None,
 ) -> dict[str, Any]:
-    """Compute final multiplicative score and explainable ``score_breakdown``."""
+    """Compute final multiplicative score and explainable ``score_breakdown``.
+
+    Relevance/governance/decay/domain are checked against ``cutoff`` *before*
+    applying bounded ``salience`` so high salience cannot push irrelevant or
+    heavily decayed entries across the recall gate.
+    """
     cfg = config or ScoringConfig()
     tier = classify_decay_tier(row)
     decay_mult = read_time_decay(
@@ -328,7 +367,11 @@ def score_candidate(
         protected=(tier == "protected"),
     )
     effective_cutoff = float(cfg.cutoff if cutoff_override is None else cutoff_override)
-    final_score = max(0.0, min(1.0, float(base_norm) * gov_mult * decay_mult * dom_mult))
+    pre_salience_score = max(0.0, min(1.0, float(base_norm) * gov_mult * decay_mult * dom_mult))
+    sal_val, sal_mult = salience_multiplier(row, config=cfg)
+    passed_gate = pre_salience_score >= effective_cutoff
+    final_unclamped = pre_salience_score * sal_mult
+    final_score = max(0.0, min(1.0, final_unclamped))
     return {
         "mode": mode,
         "base_raw": round(float(base_raw), 6),
@@ -341,6 +384,10 @@ def score_candidate(
         "query_domain": query_domain,
         "episode_domain": ep_dom,
         "domain_multiplier": round(float(dom_mult), 6),
+        "salience": round(float(sal_val), 6),
+        "salience_multiplier": round(float(sal_mult), 6),
+        "pre_salience_score": round(float(pre_salience_score), 6),
+        "passed_gate": bool(passed_gate),
         "final_score": round(final_score, 6),
         "cutoff": round(effective_cutoff, 6),
     }

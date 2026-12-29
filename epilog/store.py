@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .config import ACTOR, DB_PATH
-from .episode import Episode, parse_anchors
+from .episode import Episode, parse_anchors, validate_salience
 from .query_norm import CJK_FRAMING_STOP, cjk_segments, normalize_query
 from .synonyms import ConceptGroup, contains, expand_concepts, expand_set, expand_terms
 from .vectors import EMBED_MODEL, _conn_data_version, _conn_db_key, invalidate_embedding_cache
@@ -26,21 +26,58 @@ _WRITE_LOCK_STATE = threading.local()
 _STORE_CACHE_LOCK = threading.RLock()
 _STORE_WRITE_GEN: dict[str, int] = {}
 _STORE_CONN_DV: dict[int, int] = {}
-_SUPERSEDED_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+_SUPERSEDED_CACHE: dict[str, tuple[int, dict[tuple[str, ...] | None, dict[str, str]]]] = {}
 _IDF_CACHE: dict[str, tuple[int, int, dict[str, int]]] = {}
+
+
+def normalize_scopes(
+    allowed_scopes: Iterable[str] | None, *, chat: str = ""
+) -> tuple[str, ...] | None:
+    """Normalise explicit scope whitelist (or legacy ``chat``) onto ``episodes.chat``.
+
+    Returns ``None`` only when unscoped (both ``allowed_scopes is None`` and blank ``chat``).
+    Returns ``()`` when an explicit whitelist contains zero non-empty scopes (fail-closed).
+    """
+    if allowed_scopes is not None:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in allowed_scopes:
+            item = str(raw or "").strip()
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+        return tuple(out)
+    clean_chat = str(chat or "").strip()
+    return (clean_chat,) if clean_chat else None
+
+
+def normalize_kinds(kinds: Iterable[str] | None) -> tuple[str, ...] | None:
+    """Normalise optional node ``kind`` filter; empty sequence fails closed (``()``)."""
+    if kinds is None:
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in kinds:
+        item = str(raw or "").strip()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
 
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS episodes (
     id TEXT PRIMARY KEY,
     ts TEXT NOT NULL,
-    kind TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'episode',
     owner TEXT NOT NULL,
     source TEXT NOT NULL,
     confidence TEXT NOT NULL,
     title TEXT NOT NULL,
     body TEXT NOT NULL,
     tags TEXT NOT NULL DEFAULT '',
+    anchor TEXT NOT NULL DEFAULT '',
+    salience REAL NOT NULL DEFAULT 1.0,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_ts ON episodes(ts);
@@ -599,6 +636,8 @@ class Store:
             "end_msg_id": "TEXT NOT NULL DEFAULT ''",
             "anchors": "TEXT NOT NULL DEFAULT '[]'",
             "metadata": "TEXT NOT NULL DEFAULT '{}'",
+            "anchor": "TEXT NOT NULL DEFAULT ''",
+            "salience": "REAL NOT NULL DEFAULT 1.0",
         })
         self._migrate_columns("raw_events", {
             "reply_to_message_id": "TEXT NOT NULL DEFAULT ''",
@@ -612,6 +651,9 @@ class Store:
         })
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_episodes_chat_ts ON episodes(chat, ts)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_episodes_anchor ON episodes(anchor)"
         )
         self._fts_enabled = False
         self._ensure_fts()
@@ -1002,12 +1044,16 @@ class Store:
 
     def insert_episode(self, ep: Episode) -> bool:
         row = ep.as_row()
+        row["kind"] = str(row.get("kind") or "").strip() or "episode"
+        row["anchor"] = str(row.get("anchor") or "").strip()
+        row["salience"] = validate_salience(row.get("salience", 1.0))
         try:
             columns = (
                 "id", "ts", "kind", "owner", "source", "confidence", "title", "body", "tags",
                 "block_id", "chat", "started_at", "ended_at", "message_ids", "media_refs",
                 "subjective_thought", "meters_snapshot", "reconciliation_log", "narrative_summary",
                 "situation_class", "start_msg_id", "end_msg_id", "anchors", "metadata",
+                "anchor", "salience",
             )
             self.conn.execute(
                 f"INSERT INTO episodes ({', '.join(columns)}, created_at)"
@@ -1571,7 +1617,7 @@ class Store:
                 "CASE WHEN block_id='' THEN 1 ELSE 0 END AS legacy, "
                 "block_id, chat, started_at, ended_at, message_ids, media_refs, "
                 "subjective_thought, meters_snapshot, reconciliation_log, narrative_summary, "
-                "situation_class, start_msg_id, end_msg_id, metadata"
+                "situation_class, start_msg_id, end_msg_id, metadata, anchor, salience"
                 f" FROM episodes WHERE kind=?{gate} ORDER BY ts DESC LIMIT ?",
                 (kind, limit),
             ).fetchall()
@@ -1581,7 +1627,7 @@ class Store:
                 "CASE WHEN block_id='' THEN 1 ELSE 0 END AS legacy, "
                 "block_id, chat, started_at, ended_at, message_ids, media_refs, "
                 "subjective_thought, meters_snapshot, reconciliation_log, narrative_summary, "
-                "situation_class, start_msg_id, end_msg_id, metadata"
+                "situation_class, start_msg_id, end_msg_id, metadata, anchor, salience"
                 f" FROM episodes WHERE 1=1{gate} ORDER BY ts DESC LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -1589,24 +1635,47 @@ class Store:
         forgotten = self.forgotten_map([str(r["id"]) for r in items])
         return [self.redact_episode(r, forgotten.get(str(r["id"]))) for r in items]
 
-    def _all_superseded_map(self) -> dict[str, str]:
+    def _all_superseded_map(
+        self,
+        *,
+        allowed_scopes: Iterable[str] | None = None,
+    ) -> dict[str, str]:
+        """Active approved supersession closure, optionally restricted to ``allowed_scopes``.
+
+        Restricting replacement visibility to ``allowed_scopes`` prevents a hidden
+        out-of-scope replacement from erasing an in-scope episode (zero existence oracle).
+        """
+        scopes_norm = normalize_scopes(allowed_scopes)
+        if scopes_norm is not None and not scopes_norm:
+            return {}
+        scopes_key = tuple(sorted(scopes_norm)) if scopes_norm is not None else None
         db_key, gen = _current_store_cache_gen(self.conn)
         with _STORE_CACHE_LOCK:
             cached = _SUPERSEDED_CACHE.get(db_key)
             if cached is not None and cached[0] == gen:
-                return cached[1]
+                hit = cached[1].get(scopes_key)
+                if hit is not None:
+                    return hit
+        scope_sql = ""
+        scope_params: tuple[Any, ...] = ()
+        if scopes_norm is not None:
+            s_marks = ",".join("?" for _ in scopes_norm)
+            scope_sql = f" AND chat IN ({s_marks})"
+            scope_params = scopes_norm
         rows = self.conn.execute(
             "SELECT id, json_extract(reconciliation_log,'$.supersedes') AS supersedes,"
             f" CASE WHEN ({NOT_RETRACTED} AND {NOT_FORGOTTEN}) THEN 1 ELSE 0 END AS is_active"
             " FROM episodes WHERE json_valid(reconciliation_log)"
             " AND json_extract(reconciliation_log,'$.supersedes') IS NOT NULL"
             " AND json_extract(reconciliation_log,'$.supersedes') <> ''"
-            " AND ("
+            + scope_sql
+            + " AND ("
             "  SELECT r.decision FROM episode_reviews r"
             "  WHERE r.episode_id = episodes.id"
             "  ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
             " ) = 'approved'"
-            " ORDER BY ts ASC, rowid ASC"
+            " ORDER BY ts ASC, rowid ASC",
+            scope_params,
         ).fetchall()
         active_ids = {str(r["id"]) for r in rows if int(r["is_active"] or 0) == 1}
         superseded_by: dict[str, str] = {}
@@ -1626,15 +1695,82 @@ class Store:
         with _STORE_CACHE_LOCK:
             if len(_SUPERSEDED_CACHE) >= 32:
                 _SUPERSEDED_CACHE.clear()
-            _SUPERSEDED_CACHE[db_key] = (gen, mapping)
+            entry = _SUPERSEDED_CACHE.get(db_key)
+            if entry is None or entry[0] != gen:
+                _SUPERSEDED_CACHE[db_key] = (gen, {scopes_key: mapping})
+            else:
+                entry[1][scopes_key] = mapping
         return mapping
 
-    def superseded_map(self, episode_ids: Iterable[str]) -> dict[str, str]:
+    def superseded_map(
+        self,
+        episode_ids: Iterable[str],
+        *,
+        allowed_scopes: Iterable[str] | None = None,
+    ) -> dict[str, str]:
         ids = [str(i) for i in episode_ids if i]
         if not ids:
             return {}
-        full_map = self._all_superseded_map()
+        full_map = self._all_superseded_map(allowed_scopes=allowed_scopes)
         return {eid: full_map[eid] for eid in ids if eid in full_map}
+
+    def get_latest_by_anchor(
+        self,
+        anchor: str,
+        *,
+        allowed_scopes: Iterable[str] | None = None,
+        kind: str | None = None,
+    ) -> dict | None:
+        """Return the latest active approved Episode snapshot for mutable ``anchor``.
+
+        Strictly enforces ``allowed_scopes`` (no empty-scope fallback) and uses
+        scope-restricted supersession so out-of-scope replacements never hide or
+        leak existence of visible snapshots.
+        """
+        clean_anchor = str(anchor or "").strip()
+        if not clean_anchor:
+            return None
+        scopes_norm = normalize_scopes(allowed_scopes)
+        if scopes_norm is not None and not scopes_norm:
+            return None
+        clauses = [
+            "anchor = ?",
+            NOT_RETRACTED,
+            NOT_FORGOTTEN,
+            "("
+            " SELECT r.decision FROM episode_reviews r"
+            " WHERE r.episode_id = episodes.id"
+            " ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
+            ") = 'approved'",
+        ]
+        params: list[Any] = [clean_anchor]
+        if scopes_norm is not None:
+            s_marks = ",".join("?" for _ in scopes_norm)
+            clauses.append(f"chat IN ({s_marks})")
+            params.extend(scopes_norm)
+        if kind is not None:
+            clean_kind = str(kind or "").strip()
+            if not clean_kind:
+                return None
+            clauses.append("kind = ?")
+            params.append(clean_kind)
+        rows = self.conn.execute(
+            f"SELECT * FROM episodes WHERE {' AND '.join(clauses)} ORDER BY ts DESC, rowid DESC",
+            tuple(params),
+        ).fetchall()
+        if not rows:
+            return None
+        superseded = self._all_superseded_map(allowed_scopes=scopes_norm)
+        for row in rows:
+            eid = str(row["id"])
+            if eid in superseded:
+                continue
+            item = dict(row)
+            item["review_decision"] = "approved"
+            item["review_status"] = "approved"
+            item["superseded_by"] = None
+            return item
+        return None
 
     def corpus_idf_stats(self) -> tuple[int, dict[str, int]]:
         """Return cached ``(total_fts_docs, {token: doc_freq})`` via ``fts5vocab``."""
@@ -1773,7 +1909,7 @@ class Store:
             "SELECT id, ts, kind, owner, source, confidence, title, body, tags, anchors, "
             "block_id, chat, started_at, ended_at, message_ids, media_refs, "
             "subjective_thought, meters_snapshot, reconciliation_log, narrative_summary, "
-            "situation_class, start_msg_id, end_msg_id, metadata"
+            "situation_class, start_msg_id, end_msg_id, metadata, anchor, salience"
             f" FROM episodes WHERE ({where}) AND {NOT_RETRACTED}"
             " ORDER BY CASE WHEN title LIKE ? OR body LIKE ? OR tags LIKE ? OR anchors LIKE ?"
             " THEN 0 ELSE 1 END, ts DESC LIMIT ?",
@@ -1810,7 +1946,13 @@ class Store:
         return results
 
     def expand_related(
-        self, episode_ids: list[str], *, max_extra: int = 3, min_score: float = 0.5
+        self,
+        episode_ids: list[str],
+        *,
+        max_extra: int = 3,
+        min_score: float = 0.5,
+        allowed_scopes: Iterable[str] | None = None,
+        kinds: Iterable[str] | None = None,
     ) -> list[dict]:
         if not episode_ids:
             return []
@@ -1820,7 +1962,12 @@ class Store:
             return []
         try:
             neighbours = expand_links(
-                self, list(episode_ids), max_extra=max_extra, min_score=min_score
+                self,
+                list(episode_ids),
+                max_extra=max_extra,
+                min_score=min_score,
+                allowed_scopes=allowed_scopes,
+                kinds=kinds,
             )
         except Exception:
             return []
@@ -1828,6 +1975,31 @@ class Store:
             return []
         gone = self.retracted_ids([n.get("episode_id", "") for n in neighbours])
         return [n for n in neighbours if n.get("episode_id") not in gone]
+
+    def link_semantic_neighbors(
+        self,
+        episode_id: str,
+        *,
+        min_sim: float,
+        max_links: int = 3,
+        same_kind_only: bool = True,
+        same_scope_only: bool = True,
+        vectors: Any = None,
+        created_by: str = "linker:semantic-v1",
+    ) -> list[dict[str, Any]]:
+        """Explicitly create up to ``max_links`` highest-scoring semantic edges for one node."""
+        from .links import link_semantic_neighbors as _link_sem
+
+        return _link_sem(
+            self,
+            episode_id,
+            min_sim=min_sim,
+            max_links=max_links,
+            same_kind_only=same_kind_only,
+            same_scope_only=same_scope_only,
+            vectors=vectors,
+            created_by=created_by,
+        )
 
     def _rows_for_ids(
         self, episode_ids: Iterable[str], *, fields: str, scope: str, params: tuple
@@ -1858,26 +2030,42 @@ class Store:
         query: str,
         *,
         chat: str = "",
+        allowed_scopes: Iterable[str] | None = None,
+        kinds: Iterable[str] | None = None,
         limit: int = 40,
         include_unapproved: bool = False,
     ) -> list[tuple[str, float]]:
         if not getattr(self, "_fts_enabled", False):
+            return []
+        scopes_norm = normalize_scopes(allowed_scopes, chat=chat)
+        kinds_norm = normalize_kinds(kinds)
+        if (scopes_norm is not None and not scopes_norm) or (kinds_norm is not None and not kinds_norm):
             return []
         match_expr, query_tokens = _fts_query_expr(query)
         if not match_expr or not query_tokens:
             return []
         cap = max(1, min(int(limit or 40), 200))
         prefetch = min(max(cap * 3, 48), 500)
-        scope_sql = " AND (e.chat = ? OR e.chat = '')" if chat else ""
+        extra_clauses: list[str] = []
+        filter_params: list[Any] = []
+        if scopes_norm is not None:
+            s_marks = ",".join("?" for _ in scopes_norm)
+            extra_clauses.append(f"e.chat IN ({s_marks})")
+            filter_params.extend(scopes_norm)
+        if kinds_norm is not None:
+            k_marks = ",".join("?" for _ in kinds_norm)
+            extra_clauses.append(f"e.kind IN ({k_marks})")
+            filter_params.extend(kinds_norm)
+        scope_sql = (" AND " + " AND ".join(extra_clauses)) if extra_clauses else ""
 
         total_docs, df_map = self.corpus_idf_stats()
         use_idf = total_docs >= 20 and bool(df_map)
 
         def _fetch_fts(expr: str, row_cap: int) -> list[sqlite3.Row]:
-            q_params: tuple[Any, ...] = (expr, chat, row_cap) if chat else (expr, row_cap)
+            q_params: tuple[Any, ...] = (expr, *filter_params, row_cap)
             return self.conn.execute(
                 "SELECT f.episode_id AS id, e.kind, e.title, e.narrative_summary,"
-                " e.body, e.tags, e.anchors,"
+                " e.body, e.tags, e.anchors, e.anchor, e.salience,"
                 " -bm25(episodes_fts, 0.0, 3.0, 2.0, 1.0, 2.0, 3.5) AS bm25_score"
                 " FROM episodes_fts f"
                 " JOIN episodes e ON e.id = f.episode_id"
@@ -1915,7 +2103,7 @@ class Store:
         items = list(merged_rows.values())
         ids = [str(r["id"]) for r in items]
         reviews = self.latest_reviews(ids)
-        superseded = self.superseded_map(ids)
+        superseded = self.superseded_map(ids, allowed_scopes=scopes_norm)
 
         import math
 
@@ -2055,33 +2243,68 @@ class Store:
         limit: int = 200,
         include_ids: Iterable[str] = (),
         include_unapproved: bool = False,
+        allowed_scopes: Iterable[str] | None = None,
+        kinds: Iterable[str] | None = None,
     ) -> list[dict]:
-        """Fetch gated recall candidates scoped to ``chat`` plus unscoped rows."""
+        """Fetch gated recall candidates strictly scoped to ``allowed_scopes`` / ``chat`` and ``kinds``."""
+        scopes_norm = normalize_scopes(allowed_scopes, chat=chat)
+        kinds_norm = normalize_kinds(kinds)
+        if (scopes_norm is not None and not scopes_norm) or (kinds_norm is not None and not kinds_norm):
+            return []
         limit = max(1, min(int(limit), 1000))
-        fields = "id, ts, started_at, ended_at, kind, title, body, tags, anchors, narrative_summary, situation_class, metadata"
-        scope = "(chat=? OR chat='')" if chat else ""
-        params: tuple = (chat,) if chat else ()
-        pinned_kinds = tuple(self.pinned_kinds)
-        marks = ",".join("?" for _ in pinned_kinds)
-        pinned = self.conn.execute(
-            f"SELECT {fields} FROM episodes WHERE kind IN ({marks})"
-            f" AND {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
-            + (f" AND {scope}" if scope else "")
-            + " ORDER BY ts DESC LIMIT 200",
-            (*pinned_kinds, *params),
-        ).fetchall()
+        fields = (
+            "id, ts, started_at, ended_at, kind, chat, title, body, tags, anchors,"
+            " narrative_summary, situation_class, metadata, anchor, salience"
+        )
+        base_clauses: list[str] = []
+        base_params: list[Any] = []
+        if scopes_norm is not None:
+            s_marks = ",".join("?" for _ in scopes_norm)
+            base_clauses.append(f"chat IN ({s_marks})")
+            base_params.extend(scopes_norm)
+        if kinds_norm is not None:
+            k_marks = ",".join("?" for _ in kinds_norm)
+            base_clauses.append(f"kind IN ({k_marks})")
+            base_params.extend(kinds_norm)
+        scope_sql = " AND ".join(base_clauses)
+        params: tuple[Any, ...] = tuple(base_params)
+
+        all_pinned = tuple(self.pinned_kinds)
+        pinned_kinds = (
+            tuple(k for k in all_pinned if k in set(kinds_norm))
+            if kinds_norm is not None
+            else all_pinned
+        )
+        pinned: list[sqlite3.Row] = []
+        if pinned_kinds:
+            p_marks = ",".join("?" for _ in pinned_kinds)
+            pinned = self.conn.execute(
+                f"SELECT {fields} FROM episodes WHERE kind IN ({p_marks})"
+                f" AND {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
+                + (f" AND {scope_sql}" if scope_sql else "")
+                + " ORDER BY ts DESC LIMIT 200",
+                (*pinned_kinds, *params),
+            ).fetchall()
+
+        exclude_sql = ""
+        row_params: list[Any] = list(params)
+        if pinned_kinds:
+            p_marks = ",".join("?" for _ in pinned_kinds)
+            exclude_sql = f" AND kind NOT IN ({p_marks})"
+            row_params.extend(pinned_kinds)
+        row_params.append(limit)
         rows = self.conn.execute(
             f"SELECT {fields} FROM episodes"
             + (
-                f" WHERE {scope} AND {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
-                if scope
+                f" WHERE {scope_sql} AND {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
+                if scope_sql
                 else f" WHERE {NOT_RETRACTED} AND {NOT_FORGOTTEN}"
             )
-            + f" AND kind NOT IN ({marks})"
+            + exclude_sql
             + " ORDER BY ts DESC LIMIT ?",
-            (*params, *pinned_kinds, limit),
+            tuple(row_params),
         ).fetchall()
-        extra_rows = self._rows_for_ids(include_ids, fields=fields, scope=scope, params=params)
+        extra_rows = self._rows_for_ids(include_ids, fields=fields, scope=scope_sql, params=params)
         if not rows and not pinned and not extra_rows:
             return []
 
@@ -2106,7 +2329,7 @@ class Store:
             ):
                 reviews.setdefault(str(review["episode_id"]), review["decision"])
 
-        all_superseded = self._all_superseded_map()
+        all_superseded = self._all_superseded_map(allowed_scopes=scopes_norm)
         superseded = {eid: all_superseded[eid] for eid in wanted if eid in all_superseded}
 
         out: list[dict] = []

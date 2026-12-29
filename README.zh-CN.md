@@ -24,7 +24,7 @@ Epilog 将主观情节（**Episodes**）——而非原始聊天流水账——�
      默认 `half_life_days = 45.0`、`floor = 0.35`，确保旧记忆不会归零消失；而标记为 `protected` 的核心记忆（`tags` 含 `protected` 或 `kind` 属于 `soul` / `decision` / `owner_profile` / `policy`）权重严格维持 `1.0`。
 4. **发言人归属校验与跨对话隔离**
    - 多人对话会检查发言人归属（`epilog/attribution.py`），避免在群组摘要中将不同成员说过的话张冠李戴。
-   - 每次检索查询均严格限定 `(chat = ? OR chat = '')`，确保私聊（DM）记忆绝不泄露至群组对话。
+   - 自 `v1.3` 起，传入 `allowed_scopes=[...]`（或 `chat=...`）将在 SQL 检索、向量候选、取代检查与 1-hop 图谱扩展全链路执行严格 Fail-Closed 过滤（`chat IN (...)` / `chat = ?`），**绝不**附带隐式 `OR chat = ''` 回退（空列表 `allowed_scopes=[]` 直接返回 `[]`）；两者皆省略时才查询全库。
 
 ---
 

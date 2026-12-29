@@ -659,6 +659,8 @@ class Stance:
         media_refs: tuple[dict, ...] = (),
         ts: str = "",
         metadata: Mapping[str, Any] | None = None,
+        anchor: str = "",
+        salience: float = 1.0,
     ) -> Episode:
         policy = self.policy.remember
         kind = kind or policy.kind
@@ -718,6 +720,8 @@ class Stance:
             reconciliation_log={"supersedes": supersedes} if supersedes else {},
             anchors=clean_anchors,
             metadata=clean_json(dict(metadata), sanitizer=self.sanitize) if isinstance(metadata, Mapping) and metadata else {},
+            anchor=str(anchor or "").strip(),
+            salience=salience,
         )
         if not self.store.insert_episode(ep):
             raise RuntimeError("episode id collision; retry")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -52,6 +53,19 @@ def parse_anchors(raw: Any, *, limit: int = 24, max_chars: int = 80) -> tuple[st
     return tuple(out)
 
 
+def validate_salience(value: Any) -> float:
+    """Validate that salience is a strictly positive finite float."""
+    if isinstance(value, bool):
+        raise ValueError(f"salience must be a positive finite number, got {value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"salience must be a positive finite number, got {value!r}") from exc
+    if not math.isfinite(num) or num <= 0.0:
+        raise ValueError(f"salience must be strictly positive and finite, got {value!r}")
+    return num
+
+
 @dataclass(frozen=True)
 class Episode:
     """One subjective conversation block or curated memory unit."""
@@ -80,6 +94,11 @@ class Episode:
     end_msg_id: str = ""
     anchors: tuple[str, ...] = field(default_factory=tuple)
     metadata: dict[str, Any] = field(default_factory=dict)
+    anchor: str = ""
+    salience: float = 1.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "salience", validate_salience(self.salience))
 
     def as_row(self) -> dict:
         return {
@@ -107,6 +126,8 @@ class Episode:
             "end_msg_id": self.end_msg_id,
             "anchors": json.dumps(list(parse_anchors(self.anchors)), ensure_ascii=False),
             "metadata": json.dumps(self.metadata or {}, ensure_ascii=False),
+            "anchor": str(self.anchor or "").strip(),
+            "salience": float(self.salience),
         }
 
 
@@ -223,6 +244,8 @@ def parse_episode(text: str) -> Episode:
         situation_class=meta.get("situation_class", ""),
         anchors=parse_anchors(meta.get("anchors", "")),
         metadata=parsed_meta,
+        anchor=meta.get("anchor", ""),
+        salience=float(meta["salience"]) if meta.get("salience") else 1.0,
     )
 
 

@@ -545,7 +545,7 @@ def _fuse_and_rank(
     cutoff: float | None,
 ) -> list[Evidence]:
     if not fts and not semantic and not links:
-        ranked_lexical: list[tuple[float, tuple[Evidence, str, str]]] = []
+        ranked_lexical: list[tuple[float, float, tuple[Evidence, str, str]]] = []
         for hit in lexical:
             ev, kind, tags = hit
             row_meta = by_id.get(ev.episode_id) or {}
@@ -560,24 +560,26 @@ def _fuse_and_rank(
                 config=cfg,
                 cutoff_override=cutoff,
             )
-            final_score = breakdown["final_score"]
-            if final_score < breakdown["cutoff"]:
+            if not breakdown["passed_gate"]:
                 continue
+            final_score = breakdown["final_score"]
+            unclamped = breakdown["pre_salience_score"] * breakdown["salience_multiplier"]
             scored_ev = replace(
                 ev,
                 score=round(
                     ev.score
                     * breakdown["governance_multiplier"]
-                    * breakdown["domain_multiplier"],
+                    * breakdown["domain_multiplier"]
+                    * breakdown["salience_multiplier"],
                     4,
                 ),
                 score_breakdown=breakdown,
             )
-            ranked_lexical.append((final_score, (scored_ev, kind, tags)))
+            ranked_lexical.append((final_score, unclamped, (scored_ev, kind, tags)))
         ranked_lexical.sort(
-            key=lambda item: (-item[0], _rank_key(item[1], want_situation)[1:])
+            key=lambda item: (-item[0], -round(item[1], 9), _rank_key(item[2], want_situation)[1:])
         )
-        return [ev for _, (ev, _, _) in ranked_lexical[:limit]]
+        return [ev for _, _, (ev, _, _) in ranked_lexical[:limit]]
 
     lane_pairs: list[tuple[list[str], float]] = []
     if lexical:
@@ -607,7 +609,7 @@ def _fuse_and_rank(
     for episode_id, score in links:
         markers.setdefault(episode_id, []).append("link:%.3f" % score)
 
-    out: list[tuple[float, tuple[Evidence, str, str]]] = []
+    out: list[tuple[float, float, tuple[Evidence, str, str]]] = []
     for episode_id, raw_rrf in fused.items():
         row_meta = by_id.get(episode_id) or {}
         hit = lexicon.get(episode_id)
@@ -645,15 +647,17 @@ def _fuse_and_rank(
             config=cfg,
             cutoff_override=cutoff,
         )
-        final_score = breakdown["final_score"]
-        if final_score < breakdown["cutoff"]:
+        if not breakdown["passed_gate"]:
             continue
+        final_score = breakdown["final_score"]
+        unclamped = breakdown["pre_salience_score"] * breakdown["salience_multiplier"]
 
         adj_rrf = (
             raw_rrf
             * breakdown["governance_multiplier"]
             * breakdown["decay_multiplier"]
             * breakdown["domain_multiplier"]
+            * breakdown["salience_multiplier"]
         )
         if round(adj_rrf, 6) <= 0.0:
             continue
@@ -665,6 +669,7 @@ def _fuse_and_rank(
             out.append(
                 (
                     final_score,
+                    unclamped,
                     (
                         replace(
                             evidence,
@@ -685,6 +690,7 @@ def _fuse_and_rank(
         out.append(
             (
                 final_score,
+                unclamped,
                 (
                     Evidence(
                         episode_id=episode_id,
@@ -707,8 +713,8 @@ def _fuse_and_rank(
                 ),
             )
         )
-    out.sort(key=lambda item: (-item[0], _rank_key(item[1], want_situation)[1:]))
-    return [ev for _, (ev, _, _) in out[:limit]]
+    out.sort(key=lambda item: (-item[0], -round(item[1], 9), _rank_key(item[2], want_situation)[1:]))
+    return [ev for _, _, (ev, _, _) in out[:limit]]
 
 
 def recall(
@@ -731,6 +737,8 @@ def recall(
     decay_floor: float = DECAY_FLOOR,
     scoring: ScoringConfig | None = None,
     cutoff: float | None = None,
+    allowed_scopes: Iterable[str] | None = None,
+    kinds: Iterable[str] | None = None,
 ) -> list[Evidence]:
     """Return relevant Episodes ranked by the unified scoring pipeline."""
     if (
@@ -740,12 +748,27 @@ def recall(
         and not link_scores
     ):
         return []
+    scopes_set: set[str] | None = None
+    if allowed_scopes is not None:
+        scopes_set = {str(s).strip() for s in allowed_scopes if str(s or "").strip()}
+        if not scopes_set:
+            return []
+    kinds_set: set[str] | None = None
+    if kinds is not None:
+        kinds_set = {str(k).strip() for k in kinds if str(k or "").strip()}
+        if not kinds_set:
+            return []
     cfg = scoring or ScoringConfig(
         decay_half_life_days=decay_half_life_days,
         decay_floor=decay_floor,
         rrf_k=rrf_k,
     )
-    rows = list(candidates)
+    rows = [
+        row
+        for row in candidates
+        if (scopes_set is None or str(row.get("chat") or "").strip() in scopes_set)
+        and (kinds_set is None or str(row.get("kind") or "").strip() in kinds_set)
+    ]
     by_id = {str(row.get("id") or ""): row for row in rows}
     want_situation = situation_of(text)
     query_domain = detect_domain(text, situation_class=want_situation)

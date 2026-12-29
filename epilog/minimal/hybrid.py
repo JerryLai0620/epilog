@@ -9,6 +9,7 @@ from .. import links as link_layer
 from .. import query_embed
 from ..query_norm import is_trivial_query, normalize_query
 from ..scoring import ScoringConfig, detect_domain
+from ..store import normalize_kinds, normalize_scopes
 from ..vectors import (
     EMBED_DIM,
     HAS_NUMPY,
@@ -46,11 +47,28 @@ ADAPTIVE_Z_THRESHOLD = 1.8
 ADAPTIVE_MIN_FLOOR = 0.15
 
 
-def prepare_vectors(store: Any) -> tuple[Mapping[str, list[float]], list[float]]:
+def prepare_vectors(
+    store: Any,
+    *,
+    kinds: Iterable[str] | None = None,
+    allowed_scopes: Iterable[str] | None = None,
+    reference_mean: Sequence[float] | None = None,
+    query_reference_mean: Sequence[float] | None = None,
+) -> tuple[Mapping[str, list[float]], list[float]]:
     try:
-        return load_centered_corpus(store.conn)
+        return load_centered_corpus(
+            store.conn,
+            kinds=tuple(kinds) if kinds is not None else None,
+            allowed_scopes=tuple(allowed_scopes) if allowed_scopes is not None else None,
+            reference_mean=reference_mean,
+            query_reference_mean=query_reference_mean,
+        )
+    except ValueError:
+        raise
     except Exception:  # noqa: BLE001
         pass
+    if kinds is not None or allowed_scopes is not None or reference_mean is not None or query_reference_mean is not None:
+        return {}, []
     try:
         raw = load_embeddings(store.conn)
     except Exception:  # noqa: BLE001
@@ -129,13 +147,21 @@ def linked_neighbours(
     hops: int = 1,
     max_extra: int = 3,
     min_score: float = 0.5,
+    allowed_scopes: Iterable[str] | None = None,
+    kinds: Iterable[str] | None = None,
 ) -> dict[str, float]:
     seed_ids = [str(seed) for seed in seeds if seed]
     if not seed_ids:
         return {}
     try:
         rows = link_layer.expand(
-            store, seed_ids, hops=hops, max_extra=max_extra, min_score=min_score
+            store,
+            seed_ids,
+            hops=hops,
+            max_extra=max_extra,
+            min_score=min_score,
+            allowed_scopes=allowed_scopes,
+            kinds=kinds,
         )
     except Exception:  # noqa: BLE001
         return {}
@@ -158,14 +184,20 @@ def _candidates(
     limit: int,
     include_ids: Iterable[str] = (),
     include_unapproved: bool = False,
+    allowed_scopes: Iterable[str] | None = None,
+    kinds: Iterable[str] | None = None,
 ) -> list[dict]:
-    kwargs = {"chat": chat, "limit": limit, "include_ids": list(include_ids)}
+    kwargs: dict[str, Any] = {"chat": chat, "limit": limit, "include_ids": list(include_ids)}
     try:
-        accepts = "include_unapproved" in inspect.signature(store.recall_candidates).parameters
+        params = inspect.signature(store.recall_candidates).parameters
     except (TypeError, ValueError):
-        accepts = False
-    if accepts:
+        params = {}
+    if "include_unapproved" in params:
         kwargs["include_unapproved"] = include_unapproved
+    if allowed_scopes is not None and "allowed_scopes" in params:
+        kwargs["allowed_scopes"] = tuple(allowed_scopes)
+    if kinds is not None and "kinds" in params:
+        kwargs["kinds"] = tuple(kinds)
     return list(store.recall_candidates(**kwargs))
 
 
@@ -176,14 +208,27 @@ def _fts_ids(
     chat: str = "",
     limit: int = FTS_PREFETCH,
     include_unapproved: bool = False,
+    allowed_scopes: Iterable[str] | None = None,
+    kinds: Iterable[str] | None = None,
 ) -> list[tuple[str, float]]:
     fts_fn = getattr(store, "fts_recall", None)
     if fts_fn is None or limit <= 0:
         return []
+    kwargs: dict[str, Any] = {
+        "chat": chat,
+        "limit": limit,
+        "include_unapproved": include_unapproved,
+    }
     try:
-        return list(
-            fts_fn(query, chat=chat, limit=limit, include_unapproved=include_unapproved)
-        )
+        params = inspect.signature(fts_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if allowed_scopes is not None and "allowed_scopes" in params:
+        kwargs["allowed_scopes"] = tuple(allowed_scopes)
+    if kinds is not None and "kinds" in params:
+        kwargs["kinds"] = tuple(kinds)
+    try:
+        return list(fts_fn(query, **kwargs))
     except Exception:  # noqa: BLE001
         return []
 
@@ -267,12 +312,16 @@ def hybrid_recall(
     query: str,
     *,
     chat: str = "",
+    allowed_scopes: Sequence[str] | None = None,
+    kinds: Sequence[str] | None = None,
     limit: int = 4,
     window: int = 200,
     query_vec: Sequence[float] | None = None,
     query_vecs: Sequence[Sequence[float]] | None = None,
     auto_embed: bool = True,
     corpus: tuple[Mapping[str, Sequence[float]], Sequence[float]] | None = None,
+    reference_mean: Sequence[float] | None = None,
+    query_reference_mean: Sequence[float] | None = None,
     extra_rows: Iterable[Mapping[str, Any]] = (),
     fts_hits: Sequence[tuple[str, float]] | None = None,
     fts_k: int = FTS_TOP_K,
@@ -291,6 +340,10 @@ def hybrid_recall(
 ) -> list[Evidence]:
     """Parallel FTS5 + Multi-View Vector recall, 1-hop link expansion, and bounded decay."""
     text = str(query or "")
+    scopes_norm = normalize_scopes(allowed_scopes, chat=chat)
+    kinds_norm = normalize_kinds(kinds)
+    if (scopes_norm is not None and not scopes_norm) or (kinds_norm is not None and not kinds_norm):
+        return []
     if (
         is_trivial_query(text)
         and query_vec is None
@@ -308,13 +361,25 @@ def hybrid_recall(
             chat=chat,
             limit=fts_prefetch,
             include_unapproved=include_unapproved,
+            allowed_scopes=scopes_norm,
+            kinds=kinds_norm,
         )
     )
 
     vectors: Mapping[str, Sequence[float]] = {}
     mean: Sequence[float] = ()
     if query_vec is not None or query_vecs is not None or auto_embed:
-        vectors, mean = corpus if corpus is not None else prepare_vectors(store)
+        vectors, mean = (
+            corpus
+            if corpus is not None
+            else prepare_vectors(
+                store,
+                kinds=kinds_norm,
+                allowed_scopes=scopes_norm,
+                reference_mean=reference_mean,
+                query_reference_mean=query_reference_mean,
+            )
+        )
 
     raw_qvecs = _resolve_raw_queries(
         text,
@@ -370,7 +435,14 @@ def hybrid_recall(
             + [episode_id for episode_id, _ in prefetched]
         )
     )
-    extra_list = [dict(row) for row in extra_rows or ()]
+    scopes_set = set(scopes_norm) if scopes_norm is not None else None
+    kinds_set = set(kinds_norm) if kinds_norm is not None else None
+    extra_list = [
+        dict(row)
+        for row in extra_rows or ()
+        if (scopes_set is None or str(row.get("chat") or "").strip() in scopes_set)
+        and (kinds_set is None or str(row.get("kind") or "").strip() in kinds_set)
+    ]
     pool = list(
         _candidates(
             store,
@@ -378,6 +450,8 @@ def hybrid_recall(
             limit=window,
             include_ids=include_ids,
             include_unapproved=include_unapproved,
+            allowed_scopes=scopes_norm,
+            kinds=kinds_norm,
         )
     )
     if extra_list:
@@ -505,7 +579,11 @@ def hybrid_recall(
             return False
 
         seeds = [e.episode_id for e in first_pass[:LINK_SEEDS] if _is_confident_seed(e)]
-        link_scores = linked_neighbours(store, seeds) if seeds else {}
+        link_scores = (
+            linked_neighbours(store, seeds, allowed_scopes=scopes_norm, kinds=kinds_norm)
+            if seeds
+            else {}
+        )
         if not link_scores:
             return first_pass[:limit]
 
@@ -520,6 +598,8 @@ def hybrid_recall(
                     limit=window,
                     include_ids=include_all,
                     include_unapproved=include_unapproved,
+                    allowed_scopes=scopes_norm,
+                    kinds=kinds_norm,
                 )
             )
             if extra_list:
